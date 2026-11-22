@@ -1,13 +1,24 @@
 #!/bin/bash
 # Wise Linux - Hardened Initramfs VFIO Builder with Self-Verification & Rollback
 set -euo pipefail
+export LC_ALL=C
+
+if [[ $EUID -ne 0 ]]; then
+    echo "[!] ERROR: Root privileges required (run with sudo)."
+    exit 1
+fi
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXPECTED_BDF="${1:-}"
 EXPECTED_IDS="${2:-}"
 
+if [[ ! -f "$SCRIPT_DIR/gpu_detect.sh" ]]; then
+    echo "[!] ERROR: Missing $SCRIPT_DIR/gpu_detect.sh"
+    exit 1
+fi
+
 echo "[*] Re-verifying GPU topology before writing modprobe/dracut rules..."
-SCAN_OUT=$("$SCRIPT_DIR/gpu_detect.sh")
+SCAN_OUT=$(bash "$SCRIPT_DIR/gpu_detect.sh")
 
 CANDIDATE_LINE=""
 while IFS= read -r line; do
@@ -34,6 +45,11 @@ if ! [[ "$DETECTED_IDS" =~ ^[0-9a-fA-F:,]+$ ]]; then
     exit 1
 fi
 
+EXPECTED_BDF="${EXPECTED_BDF,,}"
+EXPECTED_IDS="${EXPECTED_IDS,,}"
+DETECTED_BDF="${DETECTED_BDF,,}"
+DETECTED_IDS="${DETECTED_IDS,,}"
+
 if [[ -n "$EXPECTED_BDF" ]] && [[ "$EXPECTED_BDF" != "$DETECTED_BDF" ]]; then
     echo "[!] SAFETY BLOCK: Candidate BDF changed since GUI scan ($EXPECTED_BDF != $DETECTED_BDF)! Aborting."
     exit 1
@@ -47,6 +63,14 @@ fi
 if ! command -v dracut >/dev/null 2>&1; then
     echo "[!] ERROR: dracut was not found. This step supports Fedora (dracut) only."
     exit 1
+fi
+
+if [[ -d /boot ]]; then
+    BOOT_FREE_MB=$(df -Pm /boot 2>/dev/null | awk 'NR==2 {print $4}')
+    if [[ "$BOOT_FREE_MB" =~ ^[0-9]+$ ]] && (( BOOT_FREE_MB < 100 )); then
+        echo "[!] ERROR: Insufficient free space in /boot (${BOOT_FREE_MB}MB free, need at least 100MB)."
+        exit 1
+    fi
 fi
 
 MODPROBE_CONF="/etc/modprobe.d/wise_linux_vfio.conf"
@@ -93,19 +117,27 @@ trap rollback ERR
 
 mkdir -p "$(dirname "$MODPROBE_CONF")" "$(dirname "$DRACUT_CONF")"
 
-# 1. Tell vfio-pci which devices to claim
-echo "options vfio-pci ids=${DETECTED_IDS}" > "$MODPROBE_CONF"
+# 1. Force vfio-pci to load before GPU and HDMI audio drivers and claim the detected IDs
+cat > "$MODPROBE_CONF" << EOF
+softdep nvidia pre: vfio-pci
+softdep nouveau pre: vfio-pci
+softdep amdgpu pre: vfio-pci
+softdep i915 pre: vfio-pci
+softdep xe pre: vfio-pci
+softdep snd_hda_intel pre: vfio-pci
+options vfio-pci ids=${DETECTED_IDS}
+EOF
 chmod 644 "$MODPROBE_CONF"
 
-# 2. Make sure the VFIO drivers are INSIDE the initramfs (otherwise the GPU driver may grab the card first)
-echo 'add_drivers+=" vfio vfio_iommu_type1 vfio_pci "' > "$DRACUT_CONF"
+# 2. Force early loading of VFIO drivers inside the initramfs
+echo 'force_drivers+=" vfio vfio_iommu_type1 vfio_pci "' > "$DRACUT_CONF"
 chmod 644 "$DRACUT_CONF"
 
-if ! grep -q "^options vfio-pci ids=${DETECTED_IDS}$" "$MODPROBE_CONF"; then
+if ! grep -Fqx "options vfio-pci ids=${DETECTED_IDS}" "$MODPROBE_CONF"; then
     echo "[!] Verification failed: $MODPROBE_CONF content mismatch."
     false
 fi
-if ! grep -q 'vfio_pci' "$DRACUT_CONF"; then
+if ! grep -Fqx 'force_drivers+=" vfio vfio_iommu_type1 vfio_pci "' "$DRACUT_CONF"; then
     echo "[!] Verification failed: $DRACUT_CONF content mismatch."
     false
 fi

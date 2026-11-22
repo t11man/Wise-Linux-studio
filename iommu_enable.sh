@@ -1,6 +1,12 @@
 #!/bin/bash
 # Wise Linux - Add IOMMU Kernel Parameters Only (Fedora BLS & GRUB Hardened)
 set -euo pipefail
+export LC_ALL=C
+
+if [[ $EUID -ne 0 ]]; then
+    echo "[!] ERROR: Root privileges required (run with sudo)."
+    exit 1
+fi
 
 CPU_VENDOR=$(awk -F: '/vendor_id/ {print $2; exit}' /proc/cpuinfo | tr -d ' ')
 if [[ "$CPU_VENDOR" == "GenuineIntel" ]]; then
@@ -22,7 +28,11 @@ detect_grub_cfg() {
     if [[ -f /boot/grub2/grub.cfg ]]; then
         echo "/boot/grub2/grub.cfg"
     elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
-        echo "/boot/efi/EFI/fedora/grub.cfg"
+        if grep -q 'configfile' /boot/efi/EFI/fedora/grub.cfg 2>/dev/null && [[ -d /boot/grub2 ]]; then
+            echo "/boot/grub2/grub.cfg"
+        else
+            echo "/boot/efi/EFI/fedora/grub.cfg"
+        fi
     else
         echo ""
     fi
@@ -46,34 +56,86 @@ if [[ ! -f "$ORIG_BACKUP" ]]; then
 fi
 
 # Temporary snapshot for immediate rollback if this run fails
-RUN_BACKUP="/tmp/wise_grub_iommu.run.bak.$$"
+RUN_BACKUP=$(mktemp "${STATE_DIR}/grub.run.bak.XXXXXX")
 cp -pf "$GRUB_FILE" "$RUN_BACKUP"
 
+HAD_IOMMU_FLAG=0
+HAD_IOMMU_PT=0
+grep -Eq "(^|[[:space:]\"'])${IOMMU_FLAG}([[:space:]\"']|$)" "$RUN_BACKUP" && HAD_IOMMU_FLAG=1
+grep -Eq "(^|[[:space:]\"'])iommu=pt([[:space:]\"']|$)" "$RUN_BACKUP" && HAD_IOMMU_PT=1
+
 rollback() {
+    trap - ERR
     echo "[!] Error detected during IOMMU configuration! Rolling back..."
     if [[ -f "$RUN_BACKUP" ]]; then
-        cp -pf "$RUN_BACKUP" "$GRUB_FILE"
+        cat "$RUN_BACKUP" > "$GRUB_FILE"
         rm -f "$RUN_BACKUP"
     fi
     if command -v grubby >/dev/null 2>&1; then
-        grubby --update-kernel=ALL --remove-args="intel_iommu=on amd_iommu=on iommu=pt" >/dev/null 2>&1 || true
+        local remove_list="intel_iommu=on amd_iommu=on"
+        (( HAD_IOMMU_PT == 0 )) && remove_list="${remove_list} iommu=pt"
+        grubby --update-kernel=ALL --remove-args="$remove_list" >/dev/null 2>&1 || true
+        (( HAD_IOMMU_FLAG == 1 )) && grubby --update-kernel=ALL --args="$IOMMU_FLAG" >/dev/null 2>&1 || true
     fi
     grub2-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
     exit 1
 }
 trap rollback ERR
 
-# Clean existing IOMMU flags to prevent duplicates
-sed -i 's/ intel_iommu=on//g; s/ amd_iommu=on//g; s/ iommu=pt//g' "$GRUB_FILE"
+update_grub_cmdline() {
+    local file="$1"
+    local new_flags="$2"
+    local tmp_file
+    tmp_file=$(mktemp "${STATE_DIR}/grub.tmp.XXXXXX")
+    local found=0
 
-# Inject IOMMU flag and iommu=pt into /etc/default/grub
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" =~ ^[[:space:]]*GRUB_CMDLINE_LINUX=(.*)$ ]]; then
+            found=1
+            local raw_val="${BASH_REMATCH[1]}"
+            if [[ "$raw_val" =~ ^\"(.*)\"[[:space:]]*$ ]]; then
+                raw_val="${BASH_REMATCH[1]}"
+            elif [[ "$raw_val" =~ ^\'(.*)\'[[:space:]]*$ ]]; then
+                raw_val="${BASH_REMATCH[1]}"
+            fi
+
+            local filtered=()
+            local token
+            for token in $raw_val; do
+                case "$token" in
+                    intel_iommu=on|amd_iommu=on|iommu=pt) continue ;;
+                    *) filtered+=("$token") ;;
+                esac
+            done
+
+            if (( ${#filtered[@]} > 0 )); then
+                printf 'GRUB_CMDLINE_LINUX="%s %s"\n' "$new_flags" "${filtered[*]}" >> "$tmp_file"
+            else
+                printf 'GRUB_CMDLINE_LINUX="%s"\n' "$new_flags" >> "$tmp_file"
+            fi
+        else
+            printf '%s\n' "$line" >> "$tmp_file"
+        fi
+    done < "$file"
+
+    if (( found == 0 )); then
+        printf 'GRUB_CMDLINE_LINUX="%s"\n' "$new_flags" >> "$tmp_file"
+    fi
+
+    cat "$tmp_file" > "$file"
+    rm -f "$tmp_file"
+}
+
 ARGS="${IOMMU_FLAG} iommu=pt"
-sed -i "s/GRUB_CMDLINE_LINUX=\"/GRUB_CMDLINE_LINUX=\"${ARGS} /" "$GRUB_FILE"
+update_grub_cmdline "$GRUB_FILE" "$ARGS"
 
-if ! grep -q "$IOMMU_FLAG" "$GRUB_FILE"; then
+if ! grep -Eq "^[[:space:]]*GRUB_CMDLINE_LINUX=.*${IOMMU_FLAG}" "$GRUB_FILE"; then
     echo "[!] Verification failed: $IOMMU_FLAG was not written to $GRUB_FILE."
     false
 fi
+
+echo "[*] Generating updated GRUB configuration at $GRUB_CFG..."
+grub2-mkconfig -o "$GRUB_CFG"
 
 # Update Fedora BLS entries directly via grubby (guarantees active boot entries get updated)
 if command -v grubby >/dev/null 2>&1; then
@@ -82,15 +144,14 @@ if command -v grubby >/dev/null 2>&1; then
     grubby --update-kernel=ALL --args="${ARGS}"
 fi
 
-echo "[*] Generating updated GRUB configuration at $GRUB_CFG..."
-grub2-mkconfig -o "$GRUB_CFG"
-
 # Verify active bootloader configuration contains the flag
 VERIFIED=0
-if command -v grubby >/dev/null 2>&1 && grubby --info=DEFAULT 2>/dev/null | grep -q "$IOMMU_FLAG"; then
-    VERIFIED=1
-elif [[ -d /boot/loader/entries ]] && grep -rq "$IOMMU_FLAG" /boot/loader/entries/ 2>/dev/null; then
-    VERIFIED=1
+if [[ -d /boot/loader/entries ]] && compgen -G "/boot/loader/entries/*.conf" >/dev/null; then
+    if command -v grubby >/dev/null 2>&1 && grubby --info=DEFAULT 2>/dev/null | grep -q "$IOMMU_FLAG"; then
+        VERIFIED=1
+    elif grep -rq "$IOMMU_FLAG" /boot/loader/entries/*.conf 2>/dev/null; then
+        VERIFIED=1
+    fi
 elif grep -q "$IOMMU_FLAG" "$GRUB_CFG" 2>/dev/null; then
     VERIFIED=1
 fi

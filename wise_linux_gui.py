@@ -2,6 +2,7 @@
 # Wise Linux Studio - Hardened GUI with Stdout Candidate Verification & Safe Guards
 import os
 import re
+import shutil
 import stat
 import subprocess
 import threading
@@ -19,6 +20,7 @@ class WiseLinuxGUI:
         self.script_dir = os.path.dirname(os.path.abspath(__file__))
         self.candidate_bdf = None
         self.candidate_ids = None
+        self.task_running = False
 
         tk.Label(
             root, text="Wise Linux Studio", font=("Sans", 18, "bold"),
@@ -161,8 +163,8 @@ class WiseLinuxGUI:
             return ["auto", "auto"]
         ram_str = self.ram_gb_var.get().strip()
         disk_str = self.disk_gb_var.get().strip()
-        if not (ram_str.isdigit() and disk_str.isdigit()):
-            messagebox.showerror("Invalid Input", "RAM and Disk values must be positive whole numbers (integers).")
+        if not (re.fullmatch(r"[0-9]+", ram_str) and re.fullmatch(r"[0-9]+", disk_str)):
+            messagebox.showerror("Invalid Input", "RAM and Disk values must be positive whole numbers (digits 0-9).")
             return None
         if int(ram_str) < 4 or int(disk_str) < 40:
             messagebox.showerror("Invalid Input", "Minimum allowed values: 4 GB RAM and 40 GB Disk.")
@@ -184,42 +186,111 @@ class WiseLinuxGUI:
             self.iso_path_var.set(filename)
 
     def verify_script_security(self, script_path):
+        if not os.path.lexists(script_path):
+            self.log(f"[!] ERROR: Script not found: {script_path}")
+            return False
         if os.path.islink(script_path):
             self.log(f"[!] SECURITY BLOCK: Refusing to run symlinked script: {script_path}")
             return False
-        st = os.stat(script_path)
+        try:
+            st = os.stat(script_path)
+        except OSError as e:
+            self.log(f"[!] ERROR: Cannot inspect script {script_path}: {e}")
+            return False
+        if not stat.S_ISREG(st.st_mode):
+            self.log(f"[!] SECURITY BLOCK: Not a regular file: {script_path}")
+            return False
         if bool(st.st_mode & (stat.S_IWGRP | stat.S_IWOTH)) or st.st_uid not in (0, os.getuid()):
             self.log(f"[!] SECURITY BLOCK: Insecure permissions/ownership on {script_path}")
             return False
+        if not os.access(script_path, os.X_OK):
+            self.log(f"[!] ERROR: Script is not executable (run chmod +x): {script_path}")
+            return False
         return True
 
-    def run_script_async(self, cmd_list, on_success=None):
+    def open_virt_viewer(self):
+        if not shutil.which("virt-viewer"):
+            self.log("[!] Error: 'virt-viewer' is not installed. Install it with: sudo dnf install virt-viewer")
+            return False
+        viewer_cmd = ["virt-viewer", "--connect", "qemu:///system", "--reconnect", "WiseGhost_Win11"]
+        if shutil.which("systemd-inhibit"):
+            cmd = [
+                "systemd-inhibit", "--what=sleep:idle:handle-lid-switch",
+                "--who=WiseLinux", "--why=Running Windows Gaming VM",
+                *viewer_cmd
+            ]
+        else:
+            cmd = viewer_cmd
+        try:
+            subprocess.Popen(cmd)
+            return True
+        except Exception as e:
+            self.log(f"[!] Could not launch virt-viewer: {e}")
+            return False
+
+    def run_script_async(self, cmd_list, on_success=None, on_error=None):
+        if self.task_running:
+            messagebox.showinfo("Busy", "Another operation is already running. Please wait for it to finish.")
+            return
+
         if len(cmd_list) > 1 and cmd_list[0] == "pkexec" and cmd_list[1].endswith(".sh"):
             if not self.verify_script_security(cmd_list[1]):
                 return
 
+        self.task_running = True
+
         def task():
             captured_lines = []
+            returncode = -1
+            error_msg = None
             try:
+                env = os.environ.copy()
+                env["LC_ALL"] = "C"
                 process = subprocess.Popen(
-                    cmd_list, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                    cmd_list,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    env=env,
                 )
-                for line in process.stdout:
-                    clean_line = line.rstrip()
-                    captured_lines.append(clean_line)
-                    self.root.after(0, self.log, clean_line)
-                process.wait()
-                if process.returncode == 0 and on_success:
-                    self.root.after(0, lambda: on_success(captured_lines))
-                elif process.returncode != 0:
-                    self.root.after(0, self.log, f"[!] Process exited with code {process.returncode}")
+                if process.stdout:
+                    for line in process.stdout:
+                        clean_line = line.rstrip()
+                        captured_lines.append(clean_line)
+                        self.root.after(0, self.log, clean_line)
+                returncode = process.wait()
             except Exception as e:
-                self.root.after(0, self.log, f"[!] Execution Error: {str(e)}")
+                error_msg = str(e)
+
+            def finish():
+                self.task_running = False
+                if error_msg is not None:
+                    self.log(f"[!] Execution Error: {error_msg}")
+                    if on_error:
+                        on_error(-1, captured_lines)
+                elif returncode == 0:
+                    if on_success:
+                        on_success(captured_lines)
+                else:
+                    if on_error:
+                        on_error(returncode, captured_lines)
+                    else:
+                        self.log(f"[!] Process exited with code {returncode}")
+
+            self.root.after(0, finish)
 
         threading.Thread(target=task, daemon=True).start()
 
     def scan_gpu(self):
+        if self.task_running:
+            messagebox.showinfo("Busy", "Another operation is already running. Please wait for it to finish.")
+            return
+
         script = os.path.join(self.script_dir, "gpu_detect.sh")
+        if not self.verify_script_security(script):
+            return
+
         self.candidate_bdf = None
         self.candidate_ids = None
         self.btn_iommu.config(state="disabled", bg="#45475a", fg="#cdd6f4")
@@ -230,12 +301,6 @@ class WiseLinuxGUI:
 
         def evaluate_scan_output(lines):
             joined_out = "\n".join(lines)
-
-            if "IOMMU_KERNEL_OFF=1" in joined_out:
-                self.log("[!] IOMMU is disabled in the kernel. Click '2a. Enable IOMMU', then REBOOT and re-scan.")
-                self.log("[*] (If IOMMU remains disabled after reboot, enable VT-d / AMD-Vi in your BIOS).")
-                self.btn_iommu.config(state="normal", bg="#f9e2af", fg="#11111b")
-                return
 
             pattern = re.compile(r"^CANDIDATE_BDF=(\S+)\s+CANDIDATE_IDS=([0-9a-fA-F:,]+)$")
             for line in lines:
@@ -250,20 +315,21 @@ class WiseLinuxGUI:
                 self.log("[*] NEXT STEP: Click '2. Setup GRUB' -> '3. Build Initramfs' -> REBOOT your PC before building VM!")
                 self.btn_grub.config(state="normal", bg="#89b4fa", fg="#11111b")
                 self.btn_initramfs.config(state="normal", bg="#89b4fa", fg="#11111b")
+            elif "IOMMU_KERNEL_OFF=1" in joined_out or "IOMMU Disabled" in joined_out:
+                self.log("[!] IOMMU is disabled. Click '2a. Enable IOMMU', then REBOOT and re-scan.")
+                self.log("[*] (If IOMMU remains disabled after reboot, enable VT-d / AMD-Vi in your BIOS).")
+                self.btn_iommu.config(state="normal", bg="#f9e2af", fg="#11111b")
+            elif "BLOCKED:" in joined_out:
+                self.log("[!] SAFETY LOCK: Secondary GPU cannot be safely isolated (IOMMU group conflict).")
+                self.log("[*] Phase 1 automatic isolation remains locked to protect host stability.")
+            elif "Multiple" in joined_out:
+                self.log("[!] SAFETY LOCK: Multiple secondary GPUs detected. Manual selection is not supported yet.")
+                self.log("[*] Phase 1 automatic isolation remains locked.")
             else:
-                if "IOMMU Disabled" in joined_out:
-                    self.log("[!] SAFETY LOCK: Secondary GPU detected, but IOMMU is disabled.")
-                    self.log("[*] NEXT STEP: Enable VT-d (Intel) or AMD-Vi (AMD) in BIOS and kernel parameters, then re-scan.")
-                elif "Multiple" in joined_out:
-                    self.log("[!] SAFETY LOCK: Multiple secondary GPUs detected. Manual selection is not supported yet.")
-                    self.log("[*] Phase 1 automatic isolation remains locked.")
-                else:
-                    self.log("[!] SAFETY LOCK: Single GPU detected.")
-                    self.log("[*] Phase 1 buttons are locked to protect your screen from going black.")
-                    self.log("[*] NEXT STEP: Skip Phase 1 completely! Select your ISO below and click '5. Build Ghost VM' directly.")
+                self.log("[!] SAFETY LOCK: No isolatable secondary GPU detected.")
+                self.log("[*] Phase 1 buttons are locked to protect your screen from going black.")
+                self.log("[*] NEXT STEP: Skip Phase 1 completely! Select your ISO below and click '5. Build Ghost VM' directly.")
 
-        if not self.verify_script_security(script):
-            return
         self.run_script_async([script], on_success=evaluate_scan_output)
 
     def setup_iommu(self):
@@ -332,55 +398,57 @@ class WiseLinuxGUI:
         script = os.path.join(self.script_dir, "vm_builder.sh")
         self.log("\n[*] Starting Zero-Touch Ghost VM Builder...")
 
-        def launch_viewer(_lines=None):
-            subprocess.Popen([
-                "systemd-inhibit", "--what=sleep:idle:handle-lid-switch",
-                "--who=WiseLinux", "--why=Running Windows Gaming VM",
-                "virt-viewer", "--connect", "qemu:///system", "--reconnect", "WiseGhost_Win11"
-            ])
-
         bdf_arg = self.candidate_bdf if self.candidate_bdf else ""
-        self.run_script_async(["pkexec", script, iso_path, "--build", ram_arg, disk_arg, bdf_arg], on_success=launch_viewer)
+        self.run_script_async(
+            ["pkexec", script, iso_path, "--build", ram_arg, disk_arg, bdf_arg],
+            on_success=lambda _lines: self.open_virt_viewer()
+        )
 
     def launch_existing_vm(self):
+        if self.task_running:
+            messagebox.showinfo("Busy", "Another operation is already running. Please wait for it to finish.")
+            return
+
+        self.task_running = True
         self.log("\n[*] Launching existing WiseGhost_Win11 Gaming VM...")
 
         def start_and_view():
-            res = subprocess.run(
-                ["pkexec", "virsh", "--connect", "qemu:///system", "start", "WiseGhost_Win11"],
-                capture_output=True, text=True
-            )
-            if res.returncode == 0 or "already active" in res.stderr:
-                subprocess.Popen([
-                    "systemd-inhibit", "--what=sleep:idle:handle-lid-switch",
-                    "--who=WiseLinux", "--why=Running Windows Gaming VM",
-                    "virt-viewer", "--connect", "qemu:///system", "--reconnect", "WiseGhost_Win11"
-                ])
-                self.root.after(0, self.log, "[+] VM Viewer Connected! Your files & apps are intact.")
-            else:
-                self.root.after(0, self.log, f"[!] Could not start VM: {res.stderr.strip()}")
+            res = None
+            err = None
+            try:
+                res = subprocess.run(
+                    ["pkexec", "sh", "-c", 'LC_ALL=C virsh --connect qemu:///system start "$1"', "_", "WiseGhost_Win11"],
+                    capture_output=True, text=True, errors="replace"
+                )
+            except Exception as e:
+                err = str(e)
+
+            def finish():
+                self.task_running = False
+                if err is not None:
+                    self.log(f"[!] Execution Error: {err}")
+                elif res.returncode == 0 or "already active" in res.stderr.lower():
+                    if self.open_virt_viewer():
+                        self.log("[+] VM Viewer Connected! Your files & apps are intact.")
+                else:
+                    msg = (res.stderr or res.stdout).strip()
+                    self.log(f"[!] Could not start VM: {msg}")
+
+            self.root.after(0, finish)
 
         threading.Thread(target=start_and_view, daemon=True).start()
 
     def save_vm_state(self):
-        xml_check = subprocess.run(
-            ["virsh", "--connect", "qemu:///system", "dumpxml", "WiseGhost_Win11"],
-            capture_output=True, text=True
-        )
-        if "<hostdev" in xml_check.stdout:
-            messagebox.showwarning(
-                "VFIO Passthrough Active",
-                "Saving RAM state (managedsave) is not supported while a physical GPU is passed through.\nPlease shut down Windows normally from inside the VM."
-            )
-            return
-        self.log("\n[*] Saving VM RAM state to disk (Hibernate)...")
-        self.run_script_async(
-            ["pkexec", "virsh", "--connect", "qemu:///system", "managedsave", "WiseGhost_Win11"],
-            on_success=lambda _lines: self.log("[+] VM State Saved! Next '6. Launch Gaming VM' will resume instantly.")
-        )
+        self.log("\n[*] Checking VFIO status and saving VM RAM state to disk (Hibernate)...")
+        cmd = [
+            "pkexec", "sh", "-c",
+            'xml=$(LC_ALL=C virsh --connect qemu:///system dumpxml "$1" 2>&1) || { echo "$xml"; exit 1; }; '
+            'if printf "%s" "$xml" | grep -q "<hostdev"; then exit 42; fi; '
+            'LC_ALL=C virsh --connect qemu:///system managedsave "$1"',
+            "_", "WiseGhost_Win11"
+        ]
 
-
-if __name__ == "__main__":
-    root = tk.Tk()
-    app = WiseLinuxGUI(root)
-    root.mainloop()
+        def on_save_error(code, _lines):
+            if code == 42:
+                self.log("[!] VFIO Passthrough active: managedsave blocked.")
+                messagebox

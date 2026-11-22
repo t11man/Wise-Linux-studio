@@ -170,10 +170,12 @@ do_install() {
         return 1
     fi
 
-    local funcs=() f
+    local funcs=("$bdf") f fb
     for f in /sys/bus/pci/devices/"${bdf%.*}".*; do
         if [[ -e "$f" ]] && [[ -e "$f/iommu_group" ]]; then
-            funcs+=("$(basename "$f")")
+            fb="$(basename "$f")"
+            [[ "$fb" == "$bdf" ]] && continue
+            funcs+=("$fb")
         fi
     done
     if (( ${#funcs[@]} == 0 )); then
@@ -222,8 +224,6 @@ if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 
     tail -n 1000 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
 fi
 
-VIRSH="virsh --connect qemu:///system"
-
 log() {
     echo "$(date '+%F %T') $*" >> "$LOG_FILE"
 }
@@ -245,13 +245,52 @@ modules_for_driver() {
     esac
 }
 
+bind_to_vfio() {
+    local f="$1" dev_dir="/sys/bus/pci/devices/$1" cur=""
+    if [ -L "$dev_dir/driver" ]; then
+        cur=$(basename "$(readlink "$dev_dir/driver" 2>/dev/null)" 2>/dev/null || echo "")
+    fi
+    if [ "$cur" = "vfio-pci" ] || [ "$cur" = "vfio_pci" ]; then
+        return 0
+    fi
+    if [ -n "$cur" ]; then
+        echo "$f" > "$dev_dir/driver/unbind" 2>>"$LOG_FILE" || return 1
+    fi
+    echo "vfio-pci" > "$dev_dir/driver_override" 2>>"$LOG_FILE" || return 1
+    echo "$f" > /sys/bus/pci/drivers_probe 2>>"$LOG_FILE" || return 1
+    cur=""
+    if [ -L "$dev_dir/driver" ]; then
+        cur=$(basename "$(readlink "$dev_dir/driver" 2>/dev/null)" 2>/dev/null || echo "")
+    fi
+    [ "$cur" = "vfio-pci" ] || [ "$cur" = "vfio_pci" ]
+}
+
+unbind_from_vfio() {
+    local f="$1" dev_dir="/sys/bus/pci/devices/$1" cur=""
+    if [ -L "$dev_dir/driver" ]; then
+        cur=$(basename "$(readlink "$dev_dir/driver" 2>/dev/null)" 2>/dev/null || echo "")
+    fi
+    if [ "$cur" = "vfio-pci" ] || [ "$cur" = "vfio_pci" ]; then
+        echo "$f" > "$dev_dir/driver/unbind" 2>>"$LOG_FILE" || return 1
+    fi
+    if [ -w "$dev_dir/driver_override" ]; then
+        printf '\n' > "$dev_dir/driver_override" 2>>"$LOG_FILE" || true
+    fi
+    cur=""
+    if [ -L "$dev_dir/driver" ]; then
+        cur=$(basename "$(readlink "$dev_dir/driver" 2>/dev/null)" 2>/dev/null || echo "")
+    fi
+    [ "$cur" != "vfio-pci" ] && [ "$cur" != "vfio_pci" ]
+}
+
 prepare_gpu() {
-    local drv mods m f dev vt
+    local drv mods m f vt
 
     drv=$(gpu_driver) || drv=""
     if [ "$drv" = "vfio-pci" ] || [ "$drv" = "vfio_pci" ] || [ "$drv" = "vfio" ]; then
         log "GPU is already bound to vfio ($drv). Aborting to prevent host driver loss."
-        return 1
+        [ -f "$STATE_FILE" ] && return 1
+        return 2
     fi
 
     mods=$(modules_for_driver "$drv")
@@ -295,15 +334,14 @@ prepare_gpu() {
     modprobe vfio_iommu_type1 >> "$LOG_FILE" 2>&1 || { log "could not load vfio_iommu_type1"; return 1; }
 
     for f in $GPU_FUNCS; do
-        dev="pci_$(echo "$f" | tr ':.' '__')"
-        timeout 30 $VIRSH nodedev-detach "$dev" >> "$LOG_FILE" 2>&1 || { log "could not detach $dev"; return 1; }
+        bind_to_vfio "$f" || { log "could not bind $f to vfio-pci"; return 1; }
     done
     log "GPU released to VFIO"
     return 0
 }
 
 restore_gpu() {
-    local drv f dev vt cur_drv first
+    local drv f vt cur_drv first
     local reattach_failed=0
 
     drv=$(cat "$STATE_FILE" 2>/dev/null || echo "")
@@ -317,23 +355,8 @@ restore_gpu() {
     log "restoring GPU to the host (driver: $drv)"
 
     for f in $GPU_FUNCS; do
-        cur_drv=""
-        if [ -L "/sys/bus/pci/devices/${f}/driver" ]; then
-            cur_drv=$(basename "$(readlink "/sys/bus/pci/devices/${f}/driver" 2>/dev/null)" 2>/dev/null || echo "")
-        fi
-        if [ "$cur_drv" = "vfio-pci" ] || [ "$cur_drv" = "vfio_pci" ] || [ -z "$cur_drv" ]; then
-            dev="pci_$(echo "$f" | tr ':.' '__')"
-            if ! timeout 30 $VIRSH nodedev-reattach "$dev" >> "$LOG_FILE" 2>&1; then
-                log "CRITICAL: could not reattach $dev"
-                reattach_failed=1
-            fi
-        fi
-        cur_drv=""
-        if [ -L "/sys/bus/pci/devices/${f}/driver" ]; then
-            cur_drv=$(basename "$(readlink "/sys/bus/pci/devices/${f}/driver" 2>/dev/null)" 2>/dev/null || echo "")
-        fi
-        if [ "$cur_drv" = "vfio-pci" ] || [ "$cur_drv" = "vfio_pci" ]; then
-            log "CRITICAL: $f is still bound to $cur_drv after reattach"
+        if ! unbind_from_vfio "$f"; then
+            log "CRITICAL: could not unbind $f from vfio-pci"
             reattach_failed=1
         fi
     done

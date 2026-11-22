@@ -4,18 +4,44 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORK_DIR="${SCRIPT_DIR}/debloat_temp"
 OUTPUT_ISO="${SCRIPT_DIR}/wise_debloat.iso"
 
-REAL_USER="${PKEXEC_UID:+$(id -nu "$PKEXEC_UID")}"
-REAL_USER="${REAL_USER:-${SUDO_USER:-$USER}}"
-[ "$REAL_USER" = "root" ] && REAL_USER="WiseGamer"
+ISO_TOOL="$(command -v mkisofs || command -v genisoimage || command -v xorrisofs || true)"
+if [ -z "$ISO_TOOL" ]; then
+    echo "[!] Error: Missing ISO creation tool (install xorriso or genisoimage)." >&2
+    exit 1
+fi
 
+REAL_USER="${PKEXEC_UID:+$(id -nu "$PKEXEC_UID" 2>/dev/null || true)}"
+REAL_USER="${REAL_USER:-${SUDO_USER:-${USER:-}}}"
+if [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; then
+    REAL_USER="WiseGamer"
+fi
+
+trap 'rm -rf "$WORK_DIR"' EXIT
+rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 
 # script install steam and activate it in console mode upon first boot
 cat << 'EOF' > "${WORK_DIR}/wise_console.ps1"
+$ProgressPreference = 'SilentlyContinue'
 $steamInstaller = "$env:TEMP\SteamSetup.exe"
-Invoke-WebRequest -Uri "https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe" -OutFile $steamInstaller
-Start-Process -FilePath $steamInstaller -ArgumentList "/S" -Wait
-Set-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "WiseSteamBigPicture" -Value '"C:\Program Files (x86)\Steam\steam.exe" -tenfoot'
+for ($i = 0; $i -lt 5; $i++) {
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "https://cdn.cloudflare.steamstatic.com/client/installer/SteamSetup.exe" -OutFile $steamInstaller -ErrorAction Stop
+        break
+    } catch {
+        Start-Sleep -Seconds 5
+    }
+}
+if (Test-Path $steamInstaller) {
+    Start-Process -FilePath $steamInstaller -ArgumentList "/S" -Wait
+    if (Test-Path "C:\Program Files (x86)\Steam\steam.exe") {
+        $runKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+        if (-not (Test-Path $runKey)) {
+            New-Item -Path $runKey -Force | Out-Null
+        }
+        Set-ItemProperty -Path $runKey -Name "WiseSteamBigPicture" -Value '"C:\Program Files (x86)\Steam\steam.exe" -tenfoot'
+    }
+}
 EOF
 
 cat << EOF > "${WORK_DIR}/autounattend.xml"
@@ -51,7 +77,7 @@ cat << EOF > "${WORK_DIR}/autounattend.xml"
                     </CreatePartitions>
                     <ModifyPartitions>
                         <ModifyPartition wcm:action="add"><Order>1</Order><PartitionID>1</PartitionID><Format>FAT32</Format><Label>System</Label></ModifyPartition>
-                        <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>3</PartitionID><Format>NTFS</Format><Label>WiseOS</Label></ModifyPartition>
+                        <ModifyPartition wcm:action="add"><Order>2</Order><PartitionID>3</PartitionID><Letter>C</Letter><Format>NTFS</Format><Label>WiseOS</Label></ModifyPartition>
                     </ModifyPartitions>
                 </Disk>
             </DiskConfiguration>
@@ -75,13 +101,13 @@ cat << EOF > "${WORK_DIR}/autounattend.xml"
     </settings>
     <settings pass="oobeSystem">
         <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
-            <OOBE><HideEULAPage>true</HideEULAPage><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
+            <OOBE><HideEULAPage>true</HideEULAPage><HideLocalAccountScreen>true</HideLocalAccountScreen><HideOEMRegistrationScreen>true</HideOEMRegistrationScreen><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
             <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>$REAL_USER</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
             <AutoLogon><Enabled>true</Enabled><Username>$REAL_USER</Username><Password><Value></Value><PlainText>true</PlainText></Password></AutoLogon>
             <FirstLogonCommands>
                 <SynchronousCommand wcm:action="add">
                     <Order>1</Order>
-                    <CommandLine>powershell -ExecutionPolicy Bypass -Command "Get-Volume | Where-Object {\$_.FileSystemLabel -eq 'WISE_DEBLOAT'} | ForEach-Object { &amp; (\$_.DriveLetter + ':\wise_console.ps1') }"</CommandLine>
+                    <CommandLine>powershell -ExecutionPolicy Bypass -Command "Get-Volume | Where-Object {\$_.FileSystemLabel -eq 'WISE_DEBLOAT' -and \$_.DriveLetter} | ForEach-Object { &amp; ([string]\$_.DriveLetter + ':\wise_console.ps1') }"</CommandLine>
                 </SynchronousCommand>
             </FirstLogonCommands>
         </component>
@@ -89,6 +115,5 @@ cat << EOF > "${WORK_DIR}/autounattend.xml"
 </unattend>
 EOF
 
-mkisofs -o "$OUTPUT_ISO" -J -r -V "WISE_DEBLOAT" "$WORK_DIR"
-rm -rf "$WORK_DIR"
+"$ISO_TOOL" -o "$OUTPUT_ISO" -J -r -V "WISE_DEBLOAT" "$WORK_DIR"
 echo "[+] SUCCESS: Zero-Touch Console ISO created for '$REAL_USER'!"

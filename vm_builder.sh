@@ -1,183 +1,355 @@
 #!/bin/bash
-# Wise Linux - VM Builder (builds the Windows 11 VM; attaches an isolated GPU only when it is fully validated)
+# Wise Linux - VM Builder (Windows 11 + optional GPU passthrough)
 set -euo pipefail
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WIN_ISO="${1:-}"
-MODE="${2:---build}"        # "--dry-run" or "--build"
-USER_RAM_GB="${3:-auto}"    # "auto" or integer GB
-USER_DISK_GB="${4:-auto}"   # "auto" or integer GB
-UI_CANDIDATE_BDF="${5:-}"   # 5th argument: the GPU address the user saw in the GUI scan (optional)
+MODE="${2:---build}"
+USER_RAM_GB="${3:-auto}"
+USER_DISK_GB="${4:-auto}"
+UI_CANDIDATE_BDF="${5:-}"
 
+# --- Argument validation ---
 if [ -z "$WIN_ISO" ] || [ ! -f "$WIN_ISO" ]; then
-    echo "[!] Error: Valid Windows ISO file path is required as argument 1."
-    exit 1
+    echo "[!] Error: Valid Windows ISO required (argument 1)."; exit 1
 fi
+if [ ! -r "$WIN_ISO" ]; then
+    echo "[!] Error: Windows ISO not readable: $WIN_ISO"; exit 1
+fi
+WIN_ISO="$(readlink -f "$WIN_ISO")"
 
+case "$MODE" in
+    --dry-run|--build) ;;
+    *) echo "[!] Error: Invalid MODE '$MODE'. Use --dry-run or --build."; exit 1 ;;
+esac
 if [ -n "$UI_CANDIDATE_BDF" ] && ! [[ "$UI_CANDIDATE_BDF" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
-    echo "[!] Error: Invalid GPU PCI address passed as argument 5: $UI_CANDIDATE_BDF"
-    exit 1
+    echo "[!] Error: Invalid GPU PCI address: $UI_CANDIDATE_BDF"; exit 1
 fi
 
+# --- Paths ---
 VIRTIO_ISO="${SCRIPT_DIR}/virtio-win.iso"
 DEBLOAT_ISO="${SCRIPT_DIR}/wise_debloat.iso"
 VM_NAME="WiseGhost_Win11"
 DISK_PATH="/var/lib/libvirt/images/${VM_NAME}.qcow2"
 SAFE_ISO_DIR="/var/lib/libvirt/wise_isos"
 STATE_DIR="/var/lib/wise-linux"
+
+# --- Rollback state ---
+COMMITTED=0
 VM_BUILD_STARTED=0
+OLD_DISK_EXISTED=0
+DISK_BACKUP=""
+OLD_XML=""
+OLD_NVRAM_PATH=""
+OLD_NVRAM_BACKUP=""
 
-cleanup_on_error() {
-    echo "[!] Error detected! Checking rollback state..."
-    if [ "$VM_BUILD_STARTED" -eq 1 ]; then
-        echo "[*] Rolling back partially created VM from this run..."
+cleanup_on_exit() {
+    local code=$?
+    trap - EXIT
+    if [ "$COMMITTED" -eq 0 ] && [ "$VM_BUILD_STARTED" -eq 1 ]; then
+        echo ""
+        echo "[!] Build failed (exit $code). Rolling back..."
         virsh destroy "$VM_NAME" 2>/dev/null || true
-        virsh undefine "$VM_NAME" --nvram 2>/dev/null || true
-        rm -f "$DISK_PATH" 2>/dev/null || true
+        virsh undefine "$VM_NAME" --nvram 2>/dev/null || virsh undefine "$VM_NAME" 2>/dev/null || true
+
+        if [ -n "$DISK_BACKUP" ] && [ -f "$DISK_BACKUP" ]; then
+            echo "[*] Restoring pre-existing disk from: $DISK_BACKUP"
+            rm -f "$DISK_PATH" 2>/dev/null || true
+            if mv "$DISK_BACKUP" "$DISK_PATH"; then
+                echo "[+] Disk restored."
+            else
+                echo "[!] CRITICAL: Disk restore failed! Backup preserved at: $DISK_BACKUP"
+            fi
+        elif [ "$OLD_DISK_EXISTED" -eq 0 ]; then
+            echo "[*] Removing newly-created disk (no pre-existing disk)."
+            rm -f "$DISK_PATH" 2>/dev/null || true
+        fi
+
+        if [ -n "$OLD_NVRAM_BACKUP" ] && [ -f "$OLD_NVRAM_BACKUP" ] && [ -n "$OLD_NVRAM_PATH" ]; then
+            if cp -a "$OLD_NVRAM_BACKUP" "$OLD_NVRAM_PATH" 2>/dev/null; then
+                rm -f "$OLD_NVRAM_BACKUP" 2>/dev/null || true
+            else
+                echo "[!] WARNING: Failed to restore NVRAM. Backup preserved at: $OLD_NVRAM_BACKUP"
+            fi
+        fi
+
+        if [ -n "$OLD_XML" ] && [ -s "$OLD_XML" ]; then
+            echo "[*] Restoring previous VM definition..."
+            if virsh define "$OLD_XML" >/dev/null 2>&1; then
+                echo "[+] Previous VM definition restored."
+                rm -f "$OLD_XML" 2>/dev/null || true
+            else
+                echo "[!] CRITICAL: Failed to restore VM definition! XML preserved at: $OLD_XML"
+            fi
+        fi
     fi
-    exit 1
+    exit "$code"
 }
-trap cleanup_on_error ERR
+trap cleanup_on_exit EXIT
 
-# 1. Generate Zero-Touch ISO
-"${SCRIPT_DIR}/create_debloat_iso.sh"
+# --- ISO + path validation ---
+if [ ! -f "$VIRTIO_ISO" ]; then echo "[!] Missing: $VIRTIO_ISO"; exit 1; fi
+if [ ! -r "$VIRTIO_ISO" ]; then echo "[!] Not readable: $VIRTIO_ISO"; exit 1; fi
+if [ ! -d "/var/lib/libvirt/images" ]; then echo "[!] Missing: /var/lib/libvirt/images"; exit 1; fi
 
-# 2. Check Host Hardware Resources
+# --- Resources ---
 TOTAL_RAM_MB=$(free -m | awk '/^Mem:/{print $2}')
-FREE_DISK_GB=$(df -BG /var/lib/libvirt/images 2>/dev/null | awk 'NR==2 {gsub("G","",$4); print $4}' || df -BG / | awk 'NR==2 {gsub("G","",$4); print $4}')
+if ! [[ "$TOTAL_RAM_MB" =~ ^[0-9]+$ ]] || [ "$TOTAL_RAM_MB" -lt 1 ]; then
+    echo "[!] Cannot determine total RAM."; exit 1
+fi
+AVAIL_RAW=$(df -B1 --output=avail /var/lib/libvirt/images 2>/dev/null | tail -1 | tr -d '[:space:]')
+if ! [[ "$AVAIL_RAW" =~ ^[0-9]+$ ]]; then
+    echo "[!] Cannot determine free disk space."; exit 1
+fi
+FREE_DISK_GB=$(( AVAIL_RAW / 1073741824 ))
 
 if [ "$USER_RAM_GB" = "auto" ]; then
     VM_RAM_MB=$(( TOTAL_RAM_MB * 50 / 100 ))
 else
     if ! [[ "$USER_RAM_GB" =~ ^[0-9]+$ ]] || [ "$USER_RAM_GB" -lt 4 ]; then
-        echo "[!] Invalid RAM value (${USER_RAM_GB}GB). Minimum for Windows 11 is 4GB."
-        exit 1
+        echo "[!] RAM must be an integer >= 4 GB."; exit 1
     fi
     VM_RAM_MB=$(( USER_RAM_GB * 1024 ))
 fi
 
 if [ "$USER_DISK_GB" = "auto" ]; then
-    DISK_SIZE="60"
+    DISK_SIZE=60
 else
     if ! [[ "$USER_DISK_GB" =~ ^[0-9]+$ ]] || [ "$USER_DISK_GB" -lt 40 ]; then
-        echo "[!] Invalid Disk size (${USER_DISK_GB}GB). Minimum is 40GB."
-        exit 1
+        echo "[!] Disk must be an integer >= 40 GB."; exit 1
     fi
     DISK_SIZE="$USER_DISK_GB"
 fi
 
-echo "[*] Host Status : ${TOTAL_RAM_MB}MB Total RAM | ${FREE_DISK_GB}GB Free Disk"
-echo "[*] VM Target   : ${VM_RAM_MB}MB RAM | ${DISK_SIZE}GB Thin-Provisioned Disk (sparse=yes)"
+echo "[*] Host: ${TOTAL_RAM_MB}MB RAM, ${FREE_DISK_GB}GB free"
+echo "[*] VM  : ${VM_RAM_MB}MB RAM, ${DISK_SIZE}GB disk (thin-provisioned)"
 
-# 3. Hardened Host Safety Guards (these also run in --dry-run mode)
-if [ "$TOTAL_RAM_MB" -lt 11500 ]; then
-    echo "[!] SAFETY BLOCK: Host has less than 12GB RAM (${TOTAL_RAM_MB}MB)."
-    echo "[!] Blocking VM launch to protect Fedora from freezing on this machine!"
-    exit 1
+# --- Safety guards ---
+if [ "$TOTAL_RAM_MB" -lt 7500 ]; then
+    echo "[!] SAFETY: Host has < 8GB RAM (${TOTAL_RAM_MB}MB)."; exit 1
 fi
-
-MAX_SAFE_VM_RAM=$(( TOTAL_RAM_MB - 4500 ))
-if [ "$VM_RAM_MB" -gt "$MAX_SAFE_VM_RAM" ]; then
-    echo "[!] SAFETY BLOCK: Requested ${VM_RAM_MB}MB RAM leaves less than 4.5GB for Fedora Host!"
-    echo "[!] Maximum safe VM RAM on this machine is $(( MAX_SAFE_VM_RAM / 1024 ))GB."
-    exit 1
+MAX_SAFE=$(( TOTAL_RAM_MB - 3000 ))
+if [ "$VM_RAM_MB" -gt "$MAX_SAFE" ]; then
+    echo "[!] SAFETY: VM RAM leaves < 3GB for host."; exit 1
 fi
-
 if [ "$FREE_DISK_GB" -lt 25 ]; then
-    echo "[!] SAFETY BLOCK: Less than 25GB free physical disk space (${FREE_DISK_GB}GB)."
-    exit 1
+    echo "[!] SAFETY: < 25GB free disk."; exit 1
+fi
+if [ "$FREE_DISK_GB" -lt "$DISK_SIZE" ]; then
+    echo "[!] SAFETY: Disk size ${DISK_SIZE}GB > free ${FREE_DISK_GB}GB."; exit 1
 fi
 
-# 3.5 Strict Dual-GPU Passthrough Validation
-# The GPU is attached ONLY if all conditions hold: not the boot GPU, IOMMU group present,
-# and the host driver is currently vfio-pci (i.e. the user already ran the isolation steps).
+# --- GPU passthrough (slot-based, per-function vfio-pci check) ---
 GPU_ARGS=()
 DISPLAY_ARGS=(--graphics spice --video qxl)
-
 if [ -n "$UI_CANDIDATE_BDF" ] && [ -d "/sys/bus/pci/devices/$UI_CANDIDATE_BDF" ]; then
-    DEV_PATH="/sys/bus/pci/devices/$UI_CANDIDATE_BDF"
-    BOOT_VGA=$(cat "$DEV_PATH/boot_vga" 2>/dev/null || echo "0")
-    HAS_IOMMU=0
-    [ -e "$DEV_PATH/iommu_group" ] && HAS_IOMMU=1
+    DEV="/sys/bus/pci/devices/$UI_CANDIDATE_BDF"
+    BOOT_VGA=$(cat "$DEV/boot_vga" 2>/dev/null || echo "")
+    CUR_DRV=""
+    [ -e "$DEV/driver" ] && CUR_DRV=$(basename "$(readlink "$DEV/driver" 2>/dev/null)")
 
-    CURRENT_DRIVER=""
-    if [ -e "$DEV_PATH/driver" ]; then
-        CURRENT_DRIVER=$(basename "$(readlink "$DEV_PATH/driver")" 2>/dev/null || echo "")
-    fi
-
-    if [ "$BOOT_VGA" = "0" ] && [ "$HAS_IOMMU" -eq 1 ] && [ "$CURRENT_DRIVER" = "vfio-pci" ]; then
-        SLOT_PREFIX="${UI_CANDIDATE_BDF%.*}"
-        echo "[+] Strict Dual-GPU Mode: Validated isolatable GPU at $UI_CANDIDATE_BDF (Driver: vfio-pci)"
-        for func_path in /sys/bus/pci/devices/"${SLOT_PREFIX}".*; do
-            [ -e "$func_path" ] || continue
-            func_bdf=$(basename "$func_path")
-            virsh_pci="pci_$(echo "$func_bdf" | tr ':.' '__')"
-            echo "    -> Binding PCI function to VM: $func_bdf ($virsh_pci)"
-            GPU_ARGS+=(--hostdev "$virsh_pci")
+    if [ "$BOOT_VGA" = "0" ] && [ -e "$DEV/iommu_group" ] && [ "$CUR_DRV" = "vfio-pci" ]; then
+        SLOT="${UI_CANDIDATE_BDF%.*}"
+        SAFE=1
+        FUNCS=()
+        for fp in /sys/bus/pci/devices/"${SLOT}".*; do
+            [ -e "$fp" ] || continue
+            fb=$(basename "$fp")
+            fd=""
+            [ -e "$fp/driver" ] && fd=$(basename "$(readlink "$fp/driver" 2>/dev/null)")
+            if [ "$fd" != "vfio-pci" ]; then
+                SAFE=0
+                break
+            fi
+            FUNCS+=("$fb")
         done
+        if [ "$SAFE" -eq 1 ] && [ "${#FUNCS[@]}" -gt 0 ]; then
+            echo "[+] GPU passthrough: $UI_CANDIDATE_BDF (${#FUNCS[@]} function(s))"
+            for f in "${FUNCS[@]}"; do
+                GPU_ARGS+=(--hostdev "pci_$(echo "$f" | tr ':.' '__')")
+            done
+        else
+            echo "[*] GPU not fully isolated (some function not on vfio-pci). Using virtual display."
+        fi
     else
-        echo "[*] GPU not isolated, using virtual display"
+        echo "[*] GPU not isolated. Using virtual display."
     fi
-else
-    echo "[*] GPU not isolated, using virtual display"
 fi
 
+# --- Dry-run: exit BEFORE any modification ---
 if [ "$MODE" = "--dry-run" ]; then
-    echo "[+] DRY-RUN SUCCESS: RAM and Disk safety checks passed. GPU Args count: ${#GPU_ARGS[@]}"
+    echo ""
+    echo "[+] DRY-RUN passed. No files, VM, or network were modified."
+    echo "[*] NOTE: This does NOT confirm virt-install or Windows install will succeed."
     exit 0
 fi
 
-# 4. Safe ISO Staging
-echo "[*] Preparing safe ISO links in $SAFE_ISO_DIR..."
+# --- Build mode ---
+if [ "$EUID" -ne 0 ]; then
+    echo "[!] Error: Build mode requires root privileges (run with sudo)."; exit 1
+fi
+export LIBVIRT_DEFAULT_URI="qemu:///system"
+
+# 1. Start libvirt daemon and verify 'default' network BEFORE touching any files or VMs
+systemctl is-active --quiet libvirtd 2>/dev/null || \
+systemctl is-active --quiet virtqemud 2>/dev/null || \
+systemctl start libvirtd 2>/dev/null || \
+systemctl start virtqemud.socket 2>/dev/null || true
+
+if ! virsh net-info default >/dev/null 2>&1; then
+    echo "[!] Error: libvirt network 'default' does not exist. Please define it first."; exit 1
+fi
+NET_ACTIVE=$(virsh net-info default | awk '/^Active:/ {print $2}')
+if [ "$NET_ACTIVE" != "yes" ]; then
+    echo "[*] Starting inactive libvirt network 'default'..."
+    if ! virsh net-start default >/dev/null 2>&1; then
+        echo "[!] Error: Failed to start libvirt network 'default'."; exit 1
+    fi
+fi
+
+echo "[*] Generating debloat ISO..."
+"${SCRIPT_DIR}/create_debloat_iso.sh"
+if [ ! -f "$DEBLOAT_ISO" ]; then
+    echo "[!] Error: create_debloat_iso.sh did not produce $DEBLOAT_ISO"; exit 1
+fi
+
+mkdir -p "$STATE_DIR"
+chmod 700 "$STATE_DIR"
+
+echo "[*] Preparing ISO staging..."
 mkdir -p "$SAFE_ISO_DIR"
 cp -f "$VIRTIO_ISO" "$SAFE_ISO_DIR/virtio-win.iso"
 cp -f "$DEBLOAT_ISO" "$SAFE_ISO_DIR/wise_debloat.iso"
-ln -sf "$WIN_ISO" "$SAFE_ISO_DIR/win11.iso"
+if [ "$WIN_ISO" != "$SAFE_ISO_DIR/win11.iso" ]; then
+    rm -f "$SAFE_ISO_DIR/win11.iso"
+    if id qemu >/dev/null 2>&1 && runuser -u qemu -- test -r "$WIN_ISO" 2>/dev/null; then
+        ln -sf "$WIN_ISO" "$SAFE_ISO_DIR/win11.iso"
+        chcon -t virt_content_t "$WIN_ISO" 2>/dev/null || true
+    else
+        echo "[*] Staging Windows ISO into $SAFE_ISO_DIR for qemu/SELinux access..."
+        cp --reflink=auto -f "$WIN_ISO" "$SAFE_ISO_DIR/win11.iso"
+    fi
+fi
 chown -R qemu:qemu "$SAFE_ISO_DIR" 2>/dev/null || true
 chcon -R -t virt_content_t "$SAFE_ISO_DIR" 2>/dev/null || true
 
-# 5. Host SMBIOS Identity
-HOST_VENDOR=$(cat /sys/class/dmi/id/sys_vendor 2>/dev/null | tr -cd '[:alnum:] ._-' || echo "ASUS")
-HOST_PRODUCT=$(cat /sys/class/dmi/id/product_name 2>/dev/null | tr -cd '[:alnum:] ._-' || echo "System")
-HOST_BIOS_VENDOR=$(cat /sys/class/dmi/id/bios_vendor 2>/dev/null | tr -cd '[:alnum:] ._-' || echo "AMI")
-HOST_BIOS_VERSION=$(cat /sys/class/dmi/id/bios_version 2>/dev/null | tr -cd '[:alnum:] ._-' || echo "1.0")
-HOST_BOARD_VENDOR=$(cat /sys/class/dmi/id/board_vendor 2>/dev/null | tr -cd '[:alnum:] ._-' || echo "$HOST_VENDOR")
-HOST_BOARD_NAME=$(cat /sys/class/dmi/id/board_name 2>/dev/null | tr -cd '[:alnum:] ._-' || echo "$HOST_PRODUCT")
+# --- SMBIOS (host identity, preserved safely with non-empty fallback) ---
+read_dmi() {
+    local val
+    val=$(cat "$1" 2>/dev/null | tr -cd '[:alnum:] ._-' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)
+    if [ -n "$val" ]; then
+        printf '%s' "$val"
+    else
+        printf '%s' "$2"
+    fi
+}
 
+HOST_VENDOR=$(read_dmi /sys/class/dmi/id/sys_vendor "ASUS")
+HOST_PRODUCT=$(read_dmi /sys/class/dmi/id/product_name "System")
+HOST_BIOS_VENDOR=$(read_dmi /sys/class/dmi/id/bios_vendor "AMI")
+HOST_BIOS_VERSION=$(read_dmi /sys/class/dmi/id/bios_version "1.0")
+HOST_BOARD_VENDOR=$(read_dmi /sys/class/dmi/id/board_vendor "$HOST_VENDOR")
+HOST_BOARD_NAME=$(read_dmi /sys/class/dmi/id/board_name "$HOST_PRODUCT")
+
+# --- CPU ---
 TOTAL_CORES=$(nproc)
 VM_CORES=$(( TOTAL_CORES * 50 / 100 ))
 [ "$VM_CORES" -lt 2 ] && VM_CORES=2
 
-systemctl start libvirtd
-
-VM_BUILD_STARTED=1
-if virsh dominfo "$VM_NAME" >/dev/null 2>&1; then
-    virsh destroy "$VM_NAME" 2>/dev/null || true
-    virsh undefine "$VM_NAME" --nvram 2>/dev/null || true
+# --- Safely stop and back up existing VM BEFORE arming destructive rollback ---
+if [ -f "$DISK_PATH" ]; then
+    OLD_DISK_EXISTED=1
 fi
-# A rebuilt VM must never inherit a stale single-GPU configuration backup
-rm -f "${STATE_DIR}/${VM_NAME}.normal.xml" 2>/dev/null || true
 
-# 6. Build VM
+if virsh dominfo "$VM_NAME" >/dev/null 2>&1; then
+    echo "[*] Stopping existing VM '$VM_NAME'..."
+    VM_STATE=$(virsh domstate "$VM_NAME" 2>/dev/null | tr -d '[:space:]' || echo "")
+    if [ "$VM_STATE" != "shutoff" ]; then
+        virsh destroy "$VM_NAME" >/dev/null 2>&1 || true
+        sleep 1
+        VM_STATE=$(virsh domstate "$VM_NAME" 2>/dev/null | tr -d '[:space:]' || echo "")
+        if [ "$VM_STATE" != "shutoff" ]; then
+            echo "[!] Error: Failed to stop existing VM '$VM_NAME' (state: $VM_STATE). Aborting."; exit 1
+        fi
+    fi
+
+    echo "[*] Backing up existing VM XML and NVRAM..."
+    OLD_XML="${STATE_DIR}/${VM_NAME}.old.xml"
+    if ! virsh dumpxml --inactive "$VM_NAME" > "$OLD_XML" 2>/dev/null || [ ! -s "$OLD_XML" ]; then
+        rm -f "$OLD_XML" 2>/dev/null || true
+        echo "[!] Error: Failed to dump valid XML for existing VM. Aborting without changes."; exit 1
+    fi
+
+    OLD_NVRAM_PATH=$(awk -F"[><]" '/<nvram/ {print $3; exit}' "$OLD_XML" || true)
+    if [ -n "$OLD_NVRAM_PATH" ] && [ -f "$OLD_NVRAM_PATH" ]; then
+        OLD_NVRAM_BACKUP="${STATE_DIR}/${VM_NAME}.old.nvram"
+        if ! cp -a "$OLD_NVRAM_PATH" "$OLD_NVRAM_BACKUP"; then
+            rm -f "$OLD_XML" "$OLD_NVRAM_BACKUP" 2>/dev/null || true
+            echo "[!] Error: Failed to back up existing NVRAM. Aborting without changes."; exit 1
+        fi
+    fi
+
+    if ! (virsh undefine "$VM_NAME" --nvram >/dev/null 2>&1 || virsh undefine "$VM_NAME" >/dev/null 2>&1); then
+        if ! virsh dominfo "$VM_NAME" >/dev/null 2>&1; then
+            VM_BUILD_STARTED=1
+        else
+            [ -n "$OLD_XML" ] && rm -f "$OLD_XML" 2>/dev/null || true
+            [ -n "$OLD_NVRAM_BACKUP" ] && rm -f "$OLD_NVRAM_BACKUP" 2>/dev/null || true
+        fi
+        echo "[!] Error: Failed to undefine existing VM '$VM_NAME' (check snapshots or managedsave). Aborting."; exit 1
+    fi
+
+    # Arm rollback ONLY after backups are verified and old VM is undefined
+    VM_BUILD_STARTED=1
+else
+    # No existing VM definition; arm rollback before moving any pre-existing disk
+    VM_BUILD_STARTED=1
+fi
+
+# --- Backup existing disk AFTER VM is safely stopped and backed up ---
+if [ -f "$DISK_PATH" ]; then
+    TMP_BACKUP="${DISK_PATH}.bak.$(date +%s)"
+    echo "[*] Backing up existing disk: $TMP_BACKUP"
+    if ! mv "$DISK_PATH" "$TMP_BACKUP"; then
+        echo "[!] Failed to back up disk. Aborting and restoring previous VM..."; exit 1
+    fi
+    DISK_BACKUP="$TMP_BACKUP"
+fi
+
+# --- Build ---
 echo "[*] Building $VM_NAME..."
 virt-install \
     --name "$VM_NAME" \
     --ram "$VM_RAM_MB" \
     --vcpus "$VM_CORES" \
-    --cpu host-passthrough,kvm_hidden=on,feature.hypervisor.policy=disable \
+    --cpu host-passthrough,disable=hypervisor \
+    --features kvm.hidden.state=on,smm.state=on \
     --sysinfo bios.vendor="$HOST_BIOS_VENDOR",bios.version="$HOST_BIOS_VERSION",system.manufacturer="$HOST_VENDOR",system.product="$HOST_PRODUCT",baseBoard.manufacturer="$HOST_BOARD_VENDOR",baseBoard.product="$HOST_BOARD_NAME" \
     --os-variant win11 \
     --machine q35 \
     --boot uefi,cdrom,hd,bootmenu.enable=no,firmware.feature0.name=secure-boot,firmware.feature0.enabled=yes \
     --tpm backend.type=emulator,backend.version=2.0,model=tpm-tis \
-    --disk path="$DISK_PATH",size="$DISK_SIZE",bus=virtio,format=qcow2,cache=none,sparse=yes \
+    --disk path="$DISK_PATH",size="$DISK_SIZE",bus=sata,format=qcow2,cache=none,sparse=yes \
     --cdrom "$SAFE_ISO_DIR/win11.iso" \
     --disk path="$SAFE_ISO_DIR/virtio-win.iso",device=cdrom \
     --disk path="$SAFE_ISO_DIR/wise_debloat.iso",device=cdrom \
-    --network network=default,model=virtio \
+    --network network=default,model=e1000e \
     "${DISPLAY_ARGS[@]}" \
     "${GPU_ARGS[@]}" \
     --events on_reboot=restart \
     --noautoconsole
 
-echo "[+] SUCCESS: $VM_NAME built successfully!"
+# --- Success: preserve disk backup, clean up temporary XML/NVRAM backups ---
+COMMITTED=1
+[ -n "$OLD_XML" ] && rm -f "$OLD_XML" 2>/dev/null || true
+[ -n "$OLD_NVRAM_BACKUP" ] && rm -f "$OLD_NVRAM_BACKUP" 2>/dev/null || true
+rm -f "${STATE_DIR}/${VM_NAME}.normal.xml" 2>/dev/null || true
+
+echo ""
+echo "[+] SUCCESS: $VM_NAME built."
+if [ -n "$DISK_BACKUP" ] && [ -f "$DISK_BACKUP" ]; then
+    echo "[*] Old disk preserved at: $DISK_BACKUP"
+    echo "    Delete manually ONLY after confirming Windows install works."
+fi
+echo "[*] NEXT: attach virt-viewer and complete Windows 11 install."
