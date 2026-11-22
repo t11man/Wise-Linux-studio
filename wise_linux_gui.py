@@ -451,4 +451,22 @@ class WiseLinuxGUI:
         def on_save_error(code, _lines):
             if code == 42:
                 self.log("[!] VFIO Passthrough active: managedsave blocked.")
-                messagebox
+                messagebox.showwarning(
+                    "VFIO Passthrough Active",
+                    "Saving RAM state (managedsave) is not supported while a physical GPU is passed through.\n"
+                    "Please shut down Windows normally from inside the VM."
+                )
+            else:
+                self.log(f"[!] Process exited with code {code}")
+
+        self.run_script_async(
+            cmd,
+            on_success=lambda _lines: self.log("[+] VM State Saved! Next '6. Launch Gaming VM' will resume instantly."),
+            on_error=on_save_error,
+        )
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = WiseLinuxGUI(root)
+    root.mainloop()
