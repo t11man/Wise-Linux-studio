@@ -1,8 +1,13 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WORK_DIR="${SCRIPT_DIR}/debloat_temp"
 OUTPUT_ISO="${SCRIPT_DIR}/wise_debloat.iso"
+PROFILE="${1:-creator}"
+case "$PROFILE" in
+    gaming|creator) ;;
+    *) PROFILE="creator" ;;
+esac
 
 ISO_TOOL="$(command -v mkisofs || command -v genisoimage || command -v xorrisofs || true)"
 if [ -z "$ISO_TOOL" ]; then
@@ -15,14 +20,33 @@ REAL_USER="${REAL_USER:-${SUDO_USER:-${USER:-}}}"
 if [ -z "$REAL_USER" ] || [ "$REAL_USER" = "root" ]; then
     REAL_USER="WiseGamer"
 fi
+SAFE_XML_USER=$(printf '%s' "$REAL_USER" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g; s/"/\&quot;/g')
 
 trap 'rm -rf "$WORK_DIR"' EXIT
 rm -rf "$WORK_DIR"
 mkdir -p "$WORK_DIR"
 
-# script install steam and activate it in console mode upon first boot
+# 1. Base post-install script: always install VirtIO Guest Tools silently
 cat << 'EOF' > "${WORK_DIR}/wise_console.ps1"
 $ProgressPreference = 'SilentlyContinue'
+
+# Scan CD/DVD drives (D: through Z:) for virtio-win-guest-tools.exe and install silently
+$drives = 68..90 | ForEach-Object { [char]$_ + ':' }
+foreach ($d in $drives) {
+    $guestTools = "$d\virtio-win-guest-tools.exe"
+    if (Test-Path $guestTools) {
+        Write-Output "Installing VirtIO Guest Tools from $guestTools..."
+        Start-Process -FilePath $guestTools -ArgumentList "/install /passive /norestart" -Wait
+        break
+    }
+}
+EOF
+
+# 2. If gaming profile selected, append Steam installation and Big Picture auto-launch
+if [ "$PROFILE" = "gaming" ]; then
+    cat << 'EOF' >> "${WORK_DIR}/wise_console.ps1"
+
+# Gaming Profile: Download & install Steam and start in Big Picture mode
 $steamInstaller = "$env:TEMP\SteamSetup.exe"
 for ($i = 0; $i -lt 5; $i++) {
     try {
@@ -43,6 +67,7 @@ if (Test-Path $steamInstaller) {
     }
 }
 EOF
+fi
 
 cat << EOF > "${WORK_DIR}/autounattend.xml"
 <?xml version="1.0" encoding="utf-8"?>
@@ -87,7 +112,7 @@ cat << EOF > "${WORK_DIR}/autounattend.xml"
                     <InstallTo><DiskID>0</DiskID><PartitionID>3</PartitionID></InstallTo>
                 </OSImage>
             </ImageInstall>
-            <UserData><AcceptEula>true</AcceptEula><FullName>$REAL_USER</FullName><Organization>WiseLinux</Organization></UserData>
+            <UserData><AcceptEula>true</AcceptEula><FullName>$SAFE_XML_USER</FullName><Organization>WiseLinux</Organization></UserData>
         </component>
     </settings>
     <settings pass="specialize">
@@ -102,8 +127,8 @@ cat << EOF > "${WORK_DIR}/autounattend.xml"
     <settings pass="oobeSystem">
         <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
             <OOBE><HideEULAPage>true</HideEULAPage><HideLocalAccountScreen>true</HideLocalAccountScreen><HideOEMRegistrationScreen>true</HideOEMRegistrationScreen><HideOnlineAccountScreens>true</HideOnlineAccountScreens><HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE><ProtectYourPC>3</ProtectYourPC></OOBE>
-            <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>$REAL_USER</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
-            <AutoLogon><Enabled>true</Enabled><Username>$REAL_USER</Username><Password><Value></Value><PlainText>true</PlainText></Password></AutoLogon>
+            <UserAccounts><LocalAccounts><LocalAccount wcm:action="add"><Name>$SAFE_XML_USER</Name><Group>Administrators</Group><Password><Value></Value><PlainText>true</PlainText></Password></LocalAccount></LocalAccounts></UserAccounts>
+            <AutoLogon><Enabled>true</Enabled><Username>$SAFE_XML_USER</Username><Password><Value></Value><PlainText>true</PlainText></Password></AutoLogon>
             <FirstLogonCommands>
                 <SynchronousCommand wcm:action="add">
                     <Order>1</Order>
@@ -116,4 +141,4 @@ cat << EOF > "${WORK_DIR}/autounattend.xml"
 EOF
 
 "$ISO_TOOL" -o "$OUTPUT_ISO" -J -r -V "WISE_DEBLOAT" "$WORK_DIR"
-echo "[+] SUCCESS: Zero-Touch Console ISO created for '$REAL_USER'!"
+echo "[+] SUCCESS: Zero-Touch Console ISO created for '$REAL_USER' (Profile: $PROFILE)!"

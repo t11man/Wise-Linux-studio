@@ -259,6 +259,12 @@ case "$MODE" in
             echo "[*] The VM is already running."
             exit 0
         fi
+        if [[ "$state" == "paused" ]]; then
+            echo "[*] The VM is paused. Resuming..."
+            virsh_cmd resume "$VM_NAME"
+            echo "[+] VM resumed."
+            exit 0
+        fi
         # Make sure a leftover single-GPU hook can never stop the desktop during a normal start
         uninstall_hooks
         if ! revert_config; then

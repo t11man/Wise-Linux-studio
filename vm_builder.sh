@@ -9,6 +9,7 @@ MODE="${2:---build}"
 USER_RAM_GB="${3:-auto}"
 USER_DISK_GB="${4:-auto}"
 UI_CANDIDATE_BDF="${5:-}"
+VM_PROFILE="${6:-creator}"
 
 # --- Argument validation ---
 if [ -z "$WIN_ISO" ] || [ ! -f "$WIN_ISO" ]; then
@@ -22,6 +23,10 @@ WIN_ISO="$(readlink -f "$WIN_ISO")"
 case "$MODE" in
     --dry-run|--build) ;;
     *) echo "[!] Error: Invalid MODE '$MODE'. Use --dry-run or --build."; exit 1 ;;
+esac
+case "$VM_PROFILE" in
+    creator|gaming) ;;
+    *) echo "[!] Error: Invalid PROFILE '$VM_PROFILE'. Use creator or gaming."; exit 1 ;;
 esac
 if [ -n "$UI_CANDIDATE_BDF" ] && ! [[ "$UI_CANDIDATE_BDF" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]]; then
     echo "[!] Error: Invalid GPU PCI address: $UI_CANDIDATE_BDF"; exit 1
@@ -104,13 +109,29 @@ if ! [[ "$AVAIL_RAW" =~ ^[0-9]+$ ]]; then
 fi
 FREE_DISK_GB=$(( AVAIL_RAW / 1073741824 ))
 
+# --- Safety guards (Host checks) ---
+if [ "$TOTAL_RAM_MB" -lt 7500 ]; then
+    echo "[!] SAFETY: Host has < 8GB RAM (${TOTAL_RAM_MB}MB). Hard minimum 8GB required (12GB+ recommended)."; exit 1
+fi
+if [ "$FREE_DISK_GB" -lt 25 ]; then
+    echo "[!] SAFETY: < 25GB free disk (${FREE_DISK_GB}GB free). Need at least 25GB free disk space."; exit 1
+fi
+
 if [ "$USER_RAM_GB" = "auto" ]; then
     VM_RAM_MB=$(( TOTAL_RAM_MB * 50 / 100 ))
+    if [ "$VM_RAM_MB" -lt 4096 ]; then
+        VM_RAM_MB=4096
+    fi
 else
     if ! [[ "$USER_RAM_GB" =~ ^[0-9]+$ ]] || [ "$USER_RAM_GB" -lt 4 ]; then
         echo "[!] RAM must be an integer >= 4 GB."; exit 1
     fi
     VM_RAM_MB=$(( USER_RAM_GB * 1024 ))
+fi
+
+MAX_SAFE=$(( TOTAL_RAM_MB - 3072 ))
+if [ "$VM_RAM_MB" -gt "$MAX_SAFE" ]; then
+    echo "[!] SAFETY: VM RAM (${VM_RAM_MB}MB) leaves < 3GB headroom for host (Max safe: ${MAX_SAFE}MB)."; exit 1
 fi
 
 if [ "$USER_DISK_GB" = "auto" ]; then
@@ -122,23 +143,12 @@ else
     DISK_SIZE="$USER_DISK_GB"
 fi
 
-echo "[*] Host: ${TOTAL_RAM_MB}MB RAM, ${FREE_DISK_GB}GB free"
-echo "[*] VM  : ${VM_RAM_MB}MB RAM, ${DISK_SIZE}GB disk (thin-provisioned)"
-
-# --- Safety guards ---
-if [ "$TOTAL_RAM_MB" -lt 7500 ]; then
-    echo "[!] SAFETY: Host has < 8GB RAM (${TOTAL_RAM_MB}MB)."; exit 1
-fi
-MAX_SAFE=$(( TOTAL_RAM_MB - 3000 ))
-if [ "$VM_RAM_MB" -gt "$MAX_SAFE" ]; then
-    echo "[!] SAFETY: VM RAM leaves < 3GB for host."; exit 1
-fi
-if [ "$FREE_DISK_GB" -lt 25 ]; then
-    echo "[!] SAFETY: < 25GB free disk."; exit 1
-fi
 if [ "$FREE_DISK_GB" -lt "$DISK_SIZE" ]; then
     echo "[!] SAFETY: Disk size ${DISK_SIZE}GB > free ${FREE_DISK_GB}GB."; exit 1
 fi
+
+echo "[*] Host: ${TOTAL_RAM_MB}MB RAM (8GB min, 12GB+ recommended), ${FREE_DISK_GB}GB free"
+echo "[*] VM  : ${VM_RAM_MB}MB RAM, ${DISK_SIZE}GB disk (thin-provisioned), Profile: ${VM_PROFILE}"
 
 # --- GPU passthrough (slot-based, per-function vfio-pci check) ---
 GPU_ARGS=()
@@ -208,8 +218,8 @@ if [ "$NET_ACTIVE" != "yes" ]; then
     fi
 fi
 
-echo "[*] Generating debloat ISO..."
-"${SCRIPT_DIR}/create_debloat_iso.sh"
+echo "[*] Generating debloat ISO (profile: $VM_PROFILE)..."
+"${SCRIPT_DIR}/create_debloat_iso.sh" "$VM_PROFILE"
 if [ ! -f "$DEBLOAT_ISO" ]; then
     echo "[!] Error: create_debloat_iso.sh did not produce $DEBLOAT_ISO"; exit 1
 fi

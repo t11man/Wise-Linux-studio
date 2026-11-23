@@ -1,6 +1,6 @@
 Wise Linux Studio
 
-Run Windows 11 on Fedora from one simple window, with experimental GPU passthrough preparation.
+Run Windows 11 on Fedora from one simple window — built for Creators (Adobe, 3D, Office) and Gamers, with experimental GPU passthrough preparation.
 
 "status" (https://img.shields.io/badge/status-early%20beta-orange) "platform" (https://img.shields.io/badge/platform-Fedora-51A2DA) "license" (https://img.shields.io/badge/license-MIT-blue)
 
@@ -16,9 +16,9 @@ Linux already has powerful tools for virtualization and GPU passthrough, but the
 
 - Zero-touch install: pick a Windows 11 ISO and press one button.
 - UEFI, Secure Boot and a software TPM 2.0 are configured for you.
-- Automatic resources: 50% of your RAM and a 60 GB thin-provisioned disk, or set your own values.
+- Automatic resources: 50% of your RAM (minimum 4 GB) and a 60 GB thin-provisioned disk, or set your own values.
 - Build once, launch any time. Your Windows files and apps persist between sessions.
-- Host protection: the builder refuses to run with less than 12 GB of host RAM, always leaves at least 4.5 GB to Fedora, and needs at least 25 GB of free disk space.
+- Host protection: requires at least 8 GB total host RAM (12 GB+ recommended), allocates 50% RAM by default, always preserves at least 3 GB of RAM headroom for Fedora, and requires at least 25 GB of free disk space.
 
 🎮 GPU passthrough (VFIO), experimental
 
@@ -58,7 +58,7 @@ The VM builder hides the hypervisor flag and passes your host's motherboard and 
 🎯 Which buttons do I need?
 
 Goal| Buttons
-A Windows desktop inside Fedora (most users)| 5. Build Ghost VM once, then 6. Launch Gaming VM
+A Windows desktop inside Fedora (most users)| 5. Build Ghost VM once, then 6. Launch VM
 Check your hardware (changes nothing)| 1. Scan GPU
 Turn on IOMMU in the kernel (when the scan asks for it)| 2a. Enable IOMMU, reboot, scan again
 Isolate a secondary GPU for passthrough| 1, 2, 3, reboot, scan again, then 5 (experimental)
@@ -68,7 +68,7 @@ Check resources without building anything| Test Mode (Dry-Run)
 VM-only workflow (recommended)
 
 1. Press 5. Build Ghost VM and wait for Windows to install itself.
-2. Press 6. Launch Gaming VM whenever you want Windows.
+2. Press 6. Launch VM whenever you want Windows.
 
 GPU passthrough workflow (experimental)
 
@@ -83,7 +83,7 @@ GPU passthrough workflow (experimental)
 
 Operating system: Fedora only (tested on Fedora KDE). The scripts use Fedora tools and paths: "grubby", "grub2-mkconfig", BLS boot entries, "dracut", "dnf" and "systemd". Other distributions are not supported.
 
-For buttons 5 and 6: hardware virtualization enabled in the BIOS (VT-x / AMD-V), at least 12 GB of RAM, at least 25 GB of free disk space (about 80 GB recommended), UEFI, and a Windows 11 ISO.
+For buttons 5 and 6: hardware virtualization enabled in the BIOS (VT-x / AMD-V), at least 8 GB of host RAM (12 GB+ recommended), at least 25 GB of free disk space (about 80 GB recommended), UEFI, and a Windows 11 ISO.
 
 For GPU isolation (buttons 1 to 3): a desktop with two GPUs, the CPU's integrated GPU (iGPU) plus a dedicated NVIDIA or AMD GPU, UEFI, VT-d / AMD-Vi enabled, and the monitor connected to the iGPU port.
 
@@ -93,7 +93,7 @@ Desktop with iGPU + dedicated GPU| Not tested yet
 Real GPU isolation and attaching| Not tested on dual-GPU hardware
 AMD GPUs| Untested
 Two dedicated GPUs| Untested
-Single dedicated GPU without an iGPU| Not supported ("single_gpu_hooks.sh" is unfinished and unused)
+Single dedicated GPU without an iGPU| Experimental / CLI-ready via vm_launch.sh (not yet exposed in GUI)
 Other Linux distributions| Unsupported
 
 🚀 Install & run
@@ -124,7 +124,8 @@ Downloads
 - Creates a local administrator account named after your Linux username, with an empty password and automatic login.
 - Windows is not activated. You need your own license.
 - Turns off Windows telemetry and the SysMain service.
-- Currently installs Steam and starts it in Big Picture mode at logon.
+- Profile Selection: Choose between **Creator Mode** (clean debloated Windows 11 for Adobe, 3D apps, and Office without Steam) or **Gaming Mode** (auto-installs Steam and launches Big Picture mode).
+- Automatically installs VirtIO Guest Tools (virtio-win-guest-tools.exe) on first logon for seamless screen auto-resizing, SPICE display, and shared clipboard.
 
 🛡 Safety & status
 
@@ -188,9 +189,9 @@ File| Purpose
 "initramfs_setup.sh"| Rebuilds the initramfs for VFIO
 "restore_system.sh"| Removes what the tool added
 "vm_builder.sh"| Builds the Windows 11 VM (unattended)
-"create_debloat_iso.sh"| Builds the Windows answer ISO
-"single_gpu_hooks.sh"| Unfinished single-GPU experiment, not used by the GUI
- afterwards.
+"vm_launch.sh"| Starts and manages VM lifecycle, restores configurations, cleans hooks
+"create_debloat_iso.sh"| Builds the Windows answer ISO (Creator / Gaming profiles)
+"single_gpu_hooks.sh"| Single-GPU passthrough helper & libvirt hook (CLI-ready)
 
 🤝 Contributing
 

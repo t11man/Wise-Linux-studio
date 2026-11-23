@@ -14,7 +14,7 @@ class WiseLinuxGUI:
     def __init__(self, root):
         self.root = root
         self.root.title("Wise Linux - GPU VFIO & Ghost VM Manager")
-        self.root.geometry("900x680")
+        self.root.geometry("900x720")
         self.root.configure(bg="#1e1e2e")
 
         self.script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -114,9 +114,35 @@ class WiseLinuxGUI:
         self.entry_disk = tk.Entry(res_frame, textvariable=self.disk_gb_var, width=6, bg="#313244", fg="#cdd6f4", state="disabled")
         self.entry_disk.grid(row=0, column=4, padx=4)
 
+        # --- Profile Selection Row (Creator vs Gaming) ---
+        profile_frame = tk.Frame(phase2_frame, bg="#1e1e2e")
+        profile_frame.grid(row=2, column=0, columnspan=3, pady=(4, 5), sticky="w")
+
+        tk.Label(
+            profile_frame, text="Profile:", bg="#1e1e2e", fg="#cdd6f4", font=("Sans", 9, "bold")
+        ).grid(row=0, column=0, padx=(5, 10))
+
+        self.profile_var = tk.StringVar(value="creator")
+
+        self.rb_creator = tk.Radiobutton(
+            profile_frame, text="Creator Mode (Clean Win11 for Adobe / 3D / Office)",
+            variable=self.profile_var, value="creator",
+            bg="#1e1e2e", fg="#89b4fa", selectcolor="#313244",
+            activebackground="#1e1e2e", activeforeground="#89b4fa", font=("Sans", 9)
+        )
+        self.rb_creator.grid(row=0, column=1, padx=(0, 15))
+
+        self.rb_gaming = tk.Radiobutton(
+            profile_frame, text="Gaming Mode (Win11 + Auto Steam Big Picture)",
+            variable=self.profile_var, value="gaming",
+            bg="#1e1e2e", fg="#a6e3a1", selectcolor="#313244",
+            activebackground="#1e1e2e", activeforeground="#a6e3a1", font=("Sans", 9)
+        )
+        self.rb_gaming.grid(row=0, column=2, padx=5)
+
         # --- Action Buttons Row ---
         action_frame = tk.Frame(phase2_frame, bg="#1e1e2e")
-        action_frame.grid(row=2, column=0, columnspan=3, pady=(8, 2))
+        action_frame.grid(row=3, column=0, columnspan=3, pady=(8, 2))
 
         self.btn_dryrun = tk.Button(
             action_frame, text="Test Mode (Dry-Run)", bg="#89b4fa", fg="#11111b",
@@ -131,7 +157,7 @@ class WiseLinuxGUI:
         self.btn_build_vm.grid(row=0, column=1, padx=4)
 
         self.btn_launch_vm = tk.Button(
-            action_frame, text="6. Launch Gaming VM", bg="#f9e2af", fg="#11111b",
+            action_frame, text="6. Launch VM", bg="#f9e2af", fg="#11111b",
             font=("Sans", 9, "bold"), width=18, pady=5, command=self.launch_existing_vm
         )
         self.btn_launch_vm.grid(row=0, column=2, padx=4)
@@ -153,22 +179,60 @@ class WiseLinuxGUI:
         self.log("[*] Note: All changes inside Windows VM are automatically saved to disk.")
         self.log("[*] Start by clicking '1. Scan GPU' to check your hardware topology!\n")
 
+    def get_host_total_ram_mb(self):
+        try:
+            with open("/proc/meminfo", "r") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        parts = line.split()
+                        return int(parts[1]) // 1024
+        except Exception:
+            pass
+        return None
+
     def toggle_resource_inputs(self):
         state = "disabled" if self.auto_res_var.get() else "normal"
         self.entry_ram.config(state=state)
         self.entry_disk.config(state=state)
 
     def get_resource_args(self):
+        host_ram_mb = self.get_host_total_ram_mb()
+        if host_ram_mb and host_ram_mb < 7500:
+            messagebox.showerror(
+                "Insufficient Host RAM",
+                f"Host RAM is only {host_ram_mb} MB (~{round(host_ram_mb / 1024, 1)} GB).\n\n"
+                "Wise Linux requires at least 8 GB total host RAM (12 GB+ recommended) to run Windows 11 safely alongside Fedora."
+            )
+            return None
+
         if self.auto_res_var.get():
             return ["auto", "auto"]
+
         ram_str = self.ram_gb_var.get().strip()
         disk_str = self.disk_gb_var.get().strip()
         if not (re.fullmatch(r"[0-9]+", ram_str) and re.fullmatch(r"[0-9]+", disk_str)):
             messagebox.showerror("Invalid Input", "RAM and Disk values must be positive whole numbers (digits 0-9).")
             return None
-        if int(ram_str) < 4 or int(disk_str) < 40:
+
+        ram_val = int(ram_str)
+        disk_val = int(disk_str)
+
+        if ram_val < 4 or disk_val < 40:
             messagebox.showerror("Invalid Input", "Minimum allowed values: 4 GB RAM and 40 GB Disk.")
             return None
+
+        if host_ram_mb:
+            max_safe_mb = host_ram_mb - 3072
+            max_safe_gb = max_safe_mb // 1024
+            if ram_val > max_safe_gb:
+                messagebox.showerror(
+                    "RAM Headroom Safety",
+                    f"Host has {round(host_ram_mb / 1024, 1)} GB total RAM.\n\n"
+                    f"To guarantee at least 3 GB of RAM for Fedora, the VM can use at most {max_safe_gb} GB RAM.\n"
+                    f"You requested: {ram_val} GB."
+                )
+                return None
+
         return [ram_str, disk_str]
 
     def log(self, message):
@@ -369,10 +433,11 @@ class WiseLinuxGUI:
         if not res_args:
             return
         ram_arg, disk_arg = res_args
+        profile_arg = self.profile_var.get()
         script = os.path.join(self.script_dir, "vm_builder.sh")
-        self.log("\n[*] Starting SAFE DRY-RUN Test (Zero RAM / No VM Launch)...")
+        self.log(f"\n[*] Starting SAFE DRY-RUN Test (Zero RAM / No VM Launch, Profile: {profile_arg})...")
         bdf_arg = self.candidate_bdf if self.candidate_bdf else ""
-        self.run_script_async(["pkexec", script, iso_path, "--dry-run", ram_arg, disk_arg, bdf_arg])
+        self.run_script_async(["pkexec", script, iso_path, "--dry-run", ram_arg, disk_arg, bdf_arg, profile_arg])
 
     def build_vm(self):
         iso_path = self.iso_path_var.get().strip()
@@ -384,24 +449,41 @@ class WiseLinuxGUI:
         if not res_args:
             return
         ram_arg, disk_arg = res_args
+        profile_arg = self.profile_var.get()
 
         if os.path.exists("/var/lib/libvirt/images/WiseGhost_Win11.qcow2"):
             confirm = messagebox.askyesno(
                 "Overwrite Warning",
                 "WiseGhost_Win11 already exists!\n\n"
-                "If you already installed Windows, use '6. Launch Gaming VM' instead.\n"
+                "If you already installed Windows, use '6. Launch VM' instead.\n"
                 "Do you really want to wipe it and build from scratch?"
             )
             if not confirm:
                 return
 
         script = os.path.join(self.script_dir, "vm_builder.sh")
-        self.log("\n[*] Starting Zero-Touch Ghost VM Builder...")
+        self.log(f"\n[*] Starting Zero-Touch Ghost VM Builder (Profile: {profile_arg})...")
 
         bdf_arg = self.candidate_bdf if self.candidate_bdf else ""
+
+        def on_build_success(_lines):
+            self.open_virt_viewer()
+            self.log("\n" + "="*65)
+            self.log("[!] IMPORTANT: WINDOWS 11 FIRST-BOOT GUIDANCE")
+            self.log("="*65)
+            self.log("1. virt-viewer has launched. Windows Setup will copy files automatically.")
+            self.log("2. After Phase 1 setup finishes and the domain attempts to reboot,")
+            self.log("   virt-viewer will pause and display:")
+            self.log("   'Waiting for guest domain to re-start'")
+            self.log("3. When this happens, simply click '6. Launch VM' once to start the VM.")
+            self.log("4. DO NOT press any key if prompted 'Press any key to boot from CD or DVD...'")
+            self.log("   Allow Windows to boot normally from the virtual hard disk (WiseOS).")
+            self.log("5. On first logon, VirtIO Guest Tools (and Steam if Gaming Mode) will auto-install.")
+            self.log("="*65 + "\n")
+
         self.run_script_async(
-            ["pkexec", script, iso_path, "--build", ram_arg, disk_arg, bdf_arg],
-            on_success=lambda _lines: self.open_virt_viewer()
+            ["pkexec", script, iso_path, "--build", ram_arg, disk_arg, bdf_arg, profile_arg],
+            on_success=on_build_success
         )
 
     def launch_existing_vm(self):
@@ -409,34 +491,20 @@ class WiseLinuxGUI:
             messagebox.showinfo("Busy", "Another operation is already running. Please wait for it to finish.")
             return
 
-        self.task_running = True
-        self.log("\n[*] Launching existing WiseGhost_Win11 Gaming VM...")
+        script = os.path.join(self.script_dir, "vm_launch.sh")
+        if not self.verify_script_security(script):
+            return
 
-        def start_and_view():
-            res = None
-            err = None
-            try:
-                res = subprocess.run(
-                    ["pkexec", "sh", "-c", 'LC_ALL=C virsh --connect qemu:///system start "$1"', "_", "WiseGhost_Win11"],
-                    capture_output=True, text=True, errors="replace"
-                )
-            except Exception as e:
-                err = str(e)
+        self.log("\n[*] Launching WiseGhost_Win11 VM via vm_launch.sh...")
 
-            def finish():
-                self.task_running = False
-                if err is not None:
-                    self.log(f"[!] Execution Error: {err}")
-                elif res.returncode == 0 or "already active" in res.stderr.lower():
-                    if self.open_virt_viewer():
-                        self.log("[+] VM Viewer Connected! Your files & apps are intact.")
-                else:
-                    msg = (res.stderr or res.stdout).strip()
-                    self.log(f"[!] Could not start VM: {msg}")
+        def on_launch_success(_lines):
+            if self.open_virt_viewer():
+                self.log("[+] VM Viewer Connected! Your files & apps are intact.")
 
-            self.root.after(0, finish)
-
-        threading.Thread(target=start_and_view, daemon=True).start()
+        self.run_script_async(
+            ["pkexec", script, "--normal"],
+            on_success=on_launch_success
+        )
 
     def save_vm_state(self):
         self.log("\n[*] Checking VFIO status and saving VM RAM state to disk (Hibernate)...")
@@ -461,7 +529,7 @@ class WiseLinuxGUI:
 
         self.run_script_async(
             cmd,
-            on_success=lambda _lines: self.log("[+] VM State Saved! Next '6. Launch Gaming VM' will resume instantly."),
+            on_success=lambda _lines: self.log("[+] VM State Saved! Next '6. Launch VM' will resume instantly."),
             on_error=on_save_error,
         )
 
