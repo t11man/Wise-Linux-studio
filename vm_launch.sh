@@ -250,6 +250,11 @@ case "$MODE" in
         exit 0
         ;;
     --normal)
+        # Host Sleep Protection Note:
+        # Suspending Fedora while a KVM/QEMU VM (especially with VFIO GPU passthrough) is running
+        # can freeze the host desktop or hang the guest. Wise Linux Studio prevents host sleep
+        # non-destructively via `systemd-inhibit --what=sleep:idle` on the foreground `virt-viewer`
+        # session in wise_linux_gui.py (and NEVER masks system units like sleep.target).
         state=$(domain_state)
         if [[ "$state" == "missing" ]]; then
             echo "[!] The VM does not exist. Build it first with '5. Build Ghost VM'."

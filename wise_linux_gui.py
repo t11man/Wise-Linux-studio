@@ -105,13 +105,21 @@ class WiseLinuxGUI:
         self.chk_auto.grid(row=0, column=0, padx=(5, 15))
 
         tk.Label(res_frame, text="RAM (GB):", bg="#1e1e2e", fg="#cdd6f4", font=("Sans", 9)).grid(row=0, column=1)
-        self.ram_gb_var = tk.StringVar(value="8")
-        self.entry_ram = tk.Entry(res_frame, textvariable=self.ram_gb_var, width=6, bg="#313244", fg="#cdd6f4", state="disabled")
+        self.ram_gb_var = tk.StringVar(value="")
+        self.entry_ram = tk.Entry(
+            res_frame, textvariable=self.ram_gb_var, width=10,
+            bg="#313244", fg="#cdd6f4", disabledbackground="#252538",
+            disabledforeground="#a6adc8", state="disabled"
+        )
         self.entry_ram.grid(row=0, column=2, padx=(4, 15))
 
         tk.Label(res_frame, text="Disk (GB):", bg="#1e1e2e", fg="#cdd6f4", font=("Sans", 9)).grid(row=0, column=3)
-        self.disk_gb_var = tk.StringVar(value="120")
-        self.entry_disk = tk.Entry(res_frame, textvariable=self.disk_gb_var, width=6, bg="#313244", fg="#cdd6f4", state="disabled")
+        self.disk_gb_var = tk.StringVar(value="")
+        self.entry_disk = tk.Entry(
+            res_frame, textvariable=self.disk_gb_var, width=10,
+            bg="#313244", fg="#cdd6f4", disabledbackground="#252538",
+            disabledforeground="#a6adc8", state="disabled"
+        )
         self.entry_disk.grid(row=0, column=4, padx=4)
 
         # --- Profile Selection Row (Creator vs Gaming) ---
@@ -178,6 +186,7 @@ class WiseLinuxGUI:
         self.log("[*] Wise Linux Studio Ready.")
         self.log("[*] Note: All changes inside Windows VM are automatically saved to disk.")
         self.log("[*] Start by clicking '1. Scan GPU' to check your hardware topology!\n")
+        self.toggle_resource_inputs()
 
     def get_host_total_ram_mb(self):
         try:
@@ -190,10 +199,30 @@ class WiseLinuxGUI:
             pass
         return None
 
+    def get_auto_ram_gb(self):
+        host_ram_mb = self.get_host_total_ram_mb()
+        if not host_ram_mb:
+            return 8
+        auto_ram_mb = max(4096, (host_ram_mb * 50) // 100)
+        max_safe_gb = max(4, (host_ram_mb - 3072) // 1024)
+        return min(max_safe_gb, max(4, round(auto_ram_mb / 1024)))
+
     def toggle_resource_inputs(self):
-        state = "disabled" if self.auto_res_var.get() else "normal"
-        self.entry_ram.config(state=state)
-        self.entry_disk.config(state=state)
+        auto_ram_gb = self.get_auto_ram_gb()
+        if self.auto_res_var.get():
+            self.entry_ram.config(state="normal")
+            self.entry_disk.config(state="normal")
+            self.ram_gb_var.set(f"Auto ({auto_ram_gb})")
+            self.disk_gb_var.set("Auto (60)")
+            self.entry_ram.config(state="disabled")
+            self.entry_disk.config(state="disabled")
+        else:
+            self.entry_ram.config(state="normal")
+            self.entry_disk.config(state="normal")
+            if self.ram_gb_var.get().startswith("Auto") or not self.ram_gb_var.get().strip():
+                self.ram_gb_var.set(str(auto_ram_gb))
+            if self.disk_gb_var.get().startswith("Auto") or not self.disk_gb_var.get().strip():
+                self.disk_gb_var.set("60")
 
     def get_resource_args(self):
         host_ram_mb = self.get_host_total_ram_mb()
@@ -280,17 +309,47 @@ class WiseLinuxGUI:
         if shutil.which("systemd-inhibit"):
             cmd = [
                 "systemd-inhibit", "--what=sleep:idle:handle-lid-switch",
-                "--who=WiseLinux", "--why=Running Windows Gaming VM",
+                "--who=WiseLinux", "--why=Running Windows 11 VM",
                 *viewer_cmd
             ]
         else:
             cmd = viewer_cmd
         try:
-            subprocess.Popen(cmd)
-            return True
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+            )
         except Exception as e:
             self.log(f"[!] Could not launch virt-viewer: {e}")
             return False
+
+        def watch_viewer():
+            noisy_tags = (
+                "GSpice-WARNING", "GSpice-CRITICAL",
+                "Gtk-WARNING", "Gtk-CRITICAL",
+                "GLib-GObject-WARNING", "GLib-WARNING",
+                "Gdk-WARNING", "Gdk-CRITICAL",
+                "Adwaita-WARNING",
+            )
+            real_errors = []
+            if proc.stderr:
+                for line in proc.stderr:
+                    stripped = line.strip()
+                    if not stripped:
+                        continue
+                    if any(tag in stripped for tag in noisy_tags):
+                        continue
+                    real_errors.append(stripped)
+            rc = proc.wait()
+            if rc != 0:
+                detail = f": {' | '.join(real_errors[-5:])}" if real_errors else ""
+                self.root.after(0, self.log, f"[!] virt-viewer failed or exited abnormally (code {rc}){detail}")
+
+        threading.Thread(target=watch_viewer, daemon=True).start()
+        return True
 
     def run_script_async(self, cmd_list, on_success=None, on_error=None):
         if self.task_running:
@@ -439,6 +498,24 @@ class WiseLinuxGUI:
         bdf_arg = self.candidate_bdf if self.candidate_bdf else ""
         self.run_script_async(["pkexec", script, iso_path, "--dry-run", ram_arg, disk_arg, bdf_arg, profile_arg])
 
+    def check_vm_exists(self):
+        if os.path.exists("/var/lib/libvirt/images/WiseGhost_Win11.qcow2"):
+            return True
+        if shutil.which("virsh"):
+            try:
+                res = subprocess.run(
+                    ["virsh", "--connect", "qemu:///system", "dominfo", "WiseGhost_Win11"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if res.returncode == 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
     def build_vm(self):
         iso_path = self.iso_path_var.get().strip()
         if not iso_path or not os.path.isfile(iso_path):
@@ -451,12 +528,12 @@ class WiseLinuxGUI:
         ram_arg, disk_arg = res_args
         profile_arg = self.profile_var.get()
 
-        if os.path.exists("/var/lib/libvirt/images/WiseGhost_Win11.qcow2"):
+        if self.check_vm_exists():
             confirm = messagebox.askyesno(
-                "Overwrite Warning",
+                "Existing VM Warning",
                 "WiseGhost_Win11 already exists!\n\n"
                 "If you already installed Windows, use '6. Launch VM' instead.\n"
-                "Do you really want to wipe it and build from scratch?"
+                "Do you really want to wipe/replace the existing VM and build from scratch?"
             )
             if not confirm:
                 return

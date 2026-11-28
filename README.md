@@ -98,17 +98,24 @@ Other Linux distributions| Unsupported
 
 🚀 Install & run
 
+One-click Fedora setup (recommended):
+
+```bash
 git clone https://github.com/t11man/Wise-Linux-studio.git
-
 cd Wise-Linux-studio
+chmod +x install.sh
+./install.sh
+```
 
+`install.sh` installs the required Fedora packages (`qemu-kvm`, `libvirt`, `virt-install`, `virt-viewer`, `xorriso`, `python3-tkinter`, `polkit`, `swtpm`, `edk2-ovmf`), enables `libvirtd`, ensures the `default` network is active and set to autostart, adds your user to `libvirt` and `kvm`, downloads `virtio-win.iso` if missing, and creates a desktop launcher. It never modifies GRUB, VFIO, or GPU drivers.
+
+Manual setup / launch:
+
+```bash
 chmod 755 *.sh      # the GUI refuses scripts that are group/world-writable
-
+sudo dnf install -y @virtualization qemu-kvm libvirt virt-install virt-viewer xorriso python3-tkinter polkit swtpm edk2-ovmf
 python3 wise_linux_gui.py
-
-Install the dependencies first:
-
-sudo dnf install -y @virtualization python3-tkinter virt-viewer swtpm edk2-ovmf xorriso
+```
 
 Optional, for development: "sudo dnf install ShellCheck".
 
@@ -143,6 +150,15 @@ Anti-cheat compatibility| Not tested
 AMD GPUs and other distributions| Untested / unsupported
 
 Treat GPU isolation as experimental until it has been tested and reviewed on real dual-GPU hardware. See How this project was built below for how the code was written and reviewed.
+
+🔐 Security & Transparency
+
+- **Why `pkexec` / root privileges are requested**:
+  - **Host boot & VFIO isolation**: `iommu_enable.sh`, `grub_setup.sh`, `initramfs_setup.sh`, and `restore_system.sh` require root to edit `/etc/default/grub`, update Fedora BLS entries (`grubby`), write modprobe/dracut configs, and rebuild initramfs.
+  - **System VM lifecycle**: `vm_builder.sh`, `vm_launch.sh`, and `Save & Pause VM` (`virsh managedsave`) require root to manage `qemu:///system` domains, stage ISOs under `/var/lib/libvirt/wise_isos`, and configure `/var/lib/libvirt/images`.
+  - **Unprivileged by design**: `gpu_detect.sh` (hardware scan) and `virt-viewer` (running under non-destructive `systemd-inhibit` on Wayland/X11) run strictly as your normal user without root privileges.
+- **100% local & zero telemetry**: Wise Linux Studio has no telemetry, analytics, or hidden background network calls. The only host network request is the optional download of the official Fedora `virtio-win.iso` during `install.sh` setup (and inside the Windows guest, `Gaming Mode` downloads the official Steam installer).
+- **Platform & v1.0 scope**: v1.0 officially targets Fedora (`dnf`, `grubby`, `grub2-mkconfig`, `dracut`, `systemd`). `single_gpu_hooks.sh` is CLI-only in v1.0 (invoked via `sudo ./vm_launch.sh --single-gpu`, not wired into the GUI).
 
 🆘 Recovery: the PC won't boot properly after GPU isolation
 
@@ -183,6 +199,7 @@ sudo reboot
 
 File| Purpose
 "wise_linux_gui.py"| The graphical interface
+"install.sh"| One-click Fedora dependency, libvirt, virtio-win.iso, and launcher setup
 "gpu_detect.sh"| Read-only GPU and IOMMU scanner
 "iommu_enable.sh"| Adds the IOMMU kernel arguments only (button 2a)
 "grub_setup.sh"| Adds VFIO boot arguments, re-verifies hardware, keeps backups

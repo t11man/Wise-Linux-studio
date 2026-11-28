@@ -328,19 +328,25 @@ if [ -f "$DISK_PATH" ]; then
 fi
 
 # --- Build ---
+# KVM Windows 11 performance & stability optimizations:
+# - Single-socket multi-core vCPU topology (sockets=1,cores=N,threads=1) aligns with Windows scheduler/licensing expectations
+# - Hyper-V enlightenments (relaxed, vapic, spinlocks, synic, stimer) + hypervclock reduce guest timer & interrupt overhead
+# - offset=localtime keeps the Windows hardware RTC synchronized with the host clock
+# - Keep bus=sata for reliable unattended Win11 install; cache=writeback + discard=unmap improve I/O and reclaim sparse disk space
 echo "[*] Building $VM_NAME..."
 virt-install \
     --name "$VM_NAME" \
     --ram "$VM_RAM_MB" \
-    --vcpus "$VM_CORES" \
-    --cpu host-passthrough,disable=hypervisor \
-    --features kvm.hidden.state=on,smm.state=on \
+    --vcpus "$VM_CORES",sockets=1,cores="$VM_CORES",threads=1 \
+    --cpu host-passthrough \
+    --features kvm.hidden.state=on,smm.state=on,hyperv.relaxed.state=on,hyperv.vapic.state=on,hyperv.spinlocks.state=on,hyperv.spinlocks.retries=8191,hyperv.synic.state=on,hyperv.stimer.state=on \
+    --clock offset=localtime,hypervclock_present=yes \
     --sysinfo bios.vendor="$HOST_BIOS_VENDOR",bios.version="$HOST_BIOS_VERSION",system.manufacturer="$HOST_VENDOR",system.product="$HOST_PRODUCT",baseBoard.manufacturer="$HOST_BOARD_VENDOR",baseBoard.product="$HOST_BOARD_NAME" \
     --os-variant win11 \
     --machine q35 \
     --boot uefi,cdrom,hd,bootmenu.enable=no,firmware.feature0.name=secure-boot,firmware.feature0.enabled=yes \
     --tpm backend.type=emulator,backend.version=2.0,model=tpm-tis \
-    --disk path="$DISK_PATH",size="$DISK_SIZE",bus=sata,format=qcow2,cache=none,sparse=yes \
+    --disk path="$DISK_PATH",size="$DISK_SIZE",bus=sata,format=qcow2,cache=writeback,discard=unmap,sparse=yes \
     --cdrom "$SAFE_ISO_DIR/win11.iso" \
     --disk path="$SAFE_ISO_DIR/virtio-win.iso",device=cdrom \
     --disk path="$SAFE_ISO_DIR/wise_debloat.iso",device=cdrom \
