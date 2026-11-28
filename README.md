@@ -2,7 +2,7 @@ Wise Linux Studio
 
 Run Windows 11 on Linux (Fedora, Ubuntu/Debian, and Arch Linux) from one simple window — built for Creators (Adobe, 3D, Office) and Gamers, with experimental GPU passthrough preparation.
 
-"status" (https://img.shields.io/badge/status-v1.1--dev-blue) "platform" (https://img.shields.io/badge/platform-Fedora%20%7C%20Ubuntu%2FDebian%20%7C%20Arch-51A2DA) "license" (https://img.shields.io/badge/license-MIT-blue)
+"status" (https://img.shields.io/badge/status-v1.1--dev-blue) "platform" (https://img.shields.io/badge/platform-Fedora%20%7C%20Ubuntu%2FDebian%20%7C%20Arch-51A2DA) "license"https://img.shields.io/badge/license-GPL--3.0-blue)](https://www.gnu.org/licenses/gpl-3.0.html
 
 Wise Linux Studio is an GUI (Python/Tkinter + shell scripts) that builds and runs a Windows 11 virtual machine on **Fedora, Ubuntu/Debian, and Arch Linux** using libvirt, QEMU and KVM, with a fully unattended install. On desktops with two GPUs it can also prepare a dedicated GPU for VFIO passthrough.
 
