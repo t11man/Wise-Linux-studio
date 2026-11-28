@@ -4,6 +4,13 @@ set -euo pipefail
 export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/distro_detect.sh" ]]; then
+    # shellcheck source=distro_detect.sh
+    . "${SCRIPT_DIR}/distro_detect.sh"
+    HOST_DISTRO="$(detect_distro)"
+else
+    HOST_DISTRO="fedora"
+fi
 WIN_ISO="${1:-}"
 MODE="${2:---build}"
 USER_RAM_GB="${3:-auto}"
@@ -229,19 +236,35 @@ chmod 700 "$STATE_DIR"
 
 echo "[*] Preparing ISO staging..."
 mkdir -p "$SAFE_ISO_DIR"
+chmod 755 "$SAFE_ISO_DIR"
 cp -f "$VIRTIO_ISO" "$SAFE_ISO_DIR/virtio-win.iso"
 cp -f "$DEBLOAT_ISO" "$SAFE_ISO_DIR/wise_debloat.iso"
+chmod a+r "$SAFE_ISO_DIR/virtio-win.iso" "$SAFE_ISO_DIR/wise_debloat.iso" 2>/dev/null || true
+
+QEMU_USER=""
+if id qemu >/dev/null 2>&1; then
+    QEMU_USER="qemu"
+elif id libvirt-qemu >/dev/null 2>&1; then
+    QEMU_USER="libvirt-qemu"
+elif id nobody >/dev/null 2>&1; then
+    QEMU_USER="nobody"
+fi
+
 if [ "$WIN_ISO" != "$SAFE_ISO_DIR/win11.iso" ]; then
     rm -f "$SAFE_ISO_DIR/win11.iso"
-    if id qemu >/dev/null 2>&1 && runuser -u qemu -- test -r "$WIN_ISO" 2>/dev/null; then
+    if [ -n "$QEMU_USER" ] && runuser -u "$QEMU_USER" -- test -r "$WIN_ISO" 2>/dev/null; then
         ln -sf "$WIN_ISO" "$SAFE_ISO_DIR/win11.iso"
         chcon -t virt_content_t "$WIN_ISO" 2>/dev/null || true
     else
         echo "[*] Staging Windows ISO into $SAFE_ISO_DIR for qemu/SELinux access..."
         cp --reflink=auto -f "$WIN_ISO" "$SAFE_ISO_DIR/win11.iso"
+        chmod a+r "$SAFE_ISO_DIR/win11.iso" 2>/dev/null || true
     fi
 fi
-chown -R qemu:qemu "$SAFE_ISO_DIR" 2>/dev/null || true
+if [ -n "$QEMU_USER" ]; then
+    QEMU_GROUP=$(id -gn "$QEMU_USER" 2>/dev/null || echo "$QEMU_USER")
+    chown -R "${QEMU_USER}:${QEMU_GROUP}" "$SAFE_ISO_DIR" 2>/dev/null || true
+fi
 chcon -R -t virt_content_t "$SAFE_ISO_DIR" 2>/dev/null || true
 
 # --- SMBIOS (host identity, preserved safely with non-empty fallback) ---
@@ -328,6 +351,35 @@ if [ -f "$DISK_PATH" ]; then
 fi
 
 # --- Build ---
+# UEFI/OVMF firmware configuration (preserves Fedora auto-selection verbatim)
+BOOT_ARG="uefi,cdrom,hd,bootmenu.enable=no,firmware.feature0.name=secure-boot,firmware.feature0.enabled=yes"
+if [[ "$HOST_DISTRO" != "fedora" ]] && ! compgen -G "/usr/share/qemu/firmware/*.json" >/dev/null 2>&1; then
+    OVMF_LOADER=""
+    OVMF_VARS=""
+    for pair in \
+        "/usr/share/edk2/ovmf/OVMF_CODE.secboot.fd:/usr/share/edk2/ovmf/OVMF_VARS.secboot.fd" \
+        "/usr/share/OVMF/OVMF_CODE_4M.secboot.fd:/usr/share/OVMF/OVMF_VARS_4M.ms.fd" \
+        "/usr/share/OVMF/OVMF_CODE_4M.ms.fd:/usr/share/OVMF/OVMF_VARS_4M.ms.fd" \
+        "/usr/share/OVMF/OVMF_CODE.secboot.fd:/usr/share/OVMF/OVMF_VARS.ms.fd" \
+        "/usr/share/OVMF/OVMF_CODE_4M.fd:/usr/share/OVMF/OVMF_VARS_4M.fd" \
+        "/usr/share/OVMF/OVMF_CODE.fd:/usr/share/OVMF/OVMF_VARS.fd" \
+        "/usr/share/edk2/x64/OVMF_CODE.secboot.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd" \
+        "/usr/share/edk2/x64/OVMF_CODE.4m.fd:/usr/share/edk2/x64/OVMF_VARS.4m.fd" \
+        "/usr/share/edk2-ovmf/x64/OVMF_CODE.secboot.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd" \
+        "/usr/share/edk2-ovmf/x64/OVMF_CODE.fd:/usr/share/edk2-ovmf/x64/OVMF_VARS.fd"; do
+        l="${pair%%:*}"
+        v="${pair##*:}"
+        if [[ -f "$l" && -f "$v" ]]; then
+            OVMF_LOADER="$l"
+            OVMF_VARS="$v"
+            break
+        fi
+    done
+    if [[ -n "$OVMF_LOADER" && -n "$OVMF_VARS" ]]; then
+        BOOT_ARG="uefi,cdrom,hd,bootmenu.enable=no,loader=${OVMF_LOADER},loader.readonly=yes,loader.type=pflash,nvram.template=${OVMF_VARS}"
+    fi
+fi
+
 # KVM Windows 11 performance & stability optimizations:
 # - Single-socket multi-core vCPU topology (sockets=1,cores=N,threads=1) aligns with Windows scheduler/licensing expectations
 # - Hyper-V enlightenments (relaxed, vapic, spinlocks, synic, stimer) + hypervclock reduce guest timer & interrupt overhead
@@ -344,7 +396,7 @@ virt-install \
     --sysinfo bios.vendor="$HOST_BIOS_VENDOR",bios.version="$HOST_BIOS_VERSION",system.manufacturer="$HOST_VENDOR",system.product="$HOST_PRODUCT",baseBoard.manufacturer="$HOST_BOARD_VENDOR",baseBoard.product="$HOST_BOARD_NAME" \
     --os-variant win11 \
     --machine q35 \
-    --boot uefi,cdrom,hd,bootmenu.enable=no,firmware.feature0.name=secure-boot,firmware.feature0.enabled=yes \
+    --boot "$BOOT_ARG" \
     --tpm backend.type=emulator,backend.version=2.0,model=tpm-tis \
     --disk path="$DISK_PATH",size="$DISK_SIZE",bus=sata,format=qcow2,cache=writeback,discard=unmap,sparse=yes \
     --cdrom "$SAFE_ISO_DIR/win11.iso" \

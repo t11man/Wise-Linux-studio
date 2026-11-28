@@ -1,10 +1,10 @@
 Wise Linux Studio
 
-Run Windows 11 on Fedora from one simple window — built for Creators (Adobe, 3D, Office) and Gamers, with experimental GPU passthrough preparation.
+Run Windows 11 on Linux (Fedora, Ubuntu/Debian, and Arch Linux) from one simple window — built for Creators (Adobe, 3D, Office) and Gamers, with experimental GPU passthrough preparation.
 
-"status" (https://img.shields.io/badge/status-early%20beta-orange) "platform" (https://img.shields.io/badge/platform-Fedora-51A2DA) "license" (https://img.shields.io/badge/license-MIT-blue)
+"status" (https://img.shields.io/badge/status-v1.1--dev-blue) "platform" (https://img.shields.io/badge/platform-Fedora%20%7C%20Ubuntu%2FDebian%20%7C%20Arch-51A2DA) "license" (https://img.shields.io/badge/license-MIT-blue)
 
-Wise Linux Studio is a small GUI (Python/Tkinter + shell scripts) that builds and runs a Windows 11 virtual machine on Fedora using libvirt, QEMU and KVM, with a fully unattended install. On desktops with two GPUs it can also prepare a dedicated GPU for VFIO passthrough.
+Wise Linux Studio is a small GUI (Python/Tkinter + shell scripts) that builds and runs a Windows 11 virtual machine on **Fedora, Ubuntu/Debian, and Arch Linux** using libvirt, QEMU and KVM, with a fully unattended install. On desktops with two GPUs it can also prepare a dedicated GPU for VFIO passthrough.
 
 Linux already has powerful tools for virtualization and GPU passthrough, but they are scattered and complicated to configure. This project puts the essential steps in one window, with safety checks and a restore button.
 
@@ -18,7 +18,7 @@ Linux already has powerful tools for virtualization and GPU passthrough, but the
 - UEFI, Secure Boot and a software TPM 2.0 are configured for you.
 - Automatic resources: 50% of your RAM (minimum 4 GB) and a 60 GB thin-provisioned disk, or set your own values.
 - Build once, launch any time. Your Windows files and apps persist between sessions.
-- Host protection: requires at least 8 GB total host RAM (12 GB+ recommended), allocates 50% RAM by default, always preserves at least 3 GB of RAM headroom for Fedora, and requires at least 25 GB of free disk space.
+- Host protection: requires at least 8 GB total host RAM (12 GB+ recommended), allocates 50% RAM by default, always preserves at least 3 GB of RAM headroom for the host Linux OS, and requires at least 25 GB of free disk space.
 
 🎮 GPU passthrough (VFIO), experimental
 
@@ -79,17 +79,22 @@ GPU passthrough workflow (experimental)
 5. Press 1. Scan GPU again. The build step only receives the GPU address from a scan made in the same session.
 6. Press 5. Build Ghost VM. Connect a cable or switch your monitor input to the dedicated GPU, and install its driver inside Windows.
 
-🖥 Supported platform & recommended hardware
+🖥 Supported platforms & recommended hardware
 
-Operating system: Fedora only (tested on Fedora KDE). The scripts use Fedora tools and paths: "grubby", "grub2-mkconfig", BLS boot entries, "dracut", "dnf" and "systemd". Other distributions are not supported.
+Supported distributions:
+- **Fedora** (and direct derivatives, tested on Fedora KDE): uses `dnf`, `grubby`, `grub2-mkconfig`, BLS entries, and `dracut`.
+- **Ubuntu / Debian** (Ubuntu, Debian, Linux Mint, Pop!_OS): uses `apt-get`, `update-grub`, `/etc/initramfs-tools/modules`, and `update-initramfs`.
+- **Arch Linux** (Arch, EndeavourOS, Manjaro, CachyOS): uses `pacman`, `grub-mkconfig`, `/etc/mkinitcpio.conf`, and `mkinitcpio -P`.
+  - *Arch bootloader note*: Phase 2 (VM-only workflow) works with any bootloader. Phase 1 automated kernel parameter setup (`2a. Enable IOMMU` / `2. Setup GRUB`) requires **GRUB**; if `systemd-boot` is detected (`/boot/loader/loader.conf`), the script warns safely and prints the manual entry flags instead of altering boot files.
 
 For buttons 5 and 6: hardware virtualization enabled in the BIOS (VT-x / AMD-V), at least 8 GB of host RAM (12 GB+ recommended), at least 25 GB of free disk space (about 80 GB recommended), UEFI, and a Windows 11 ISO.
 
-For GPU isolation (buttons 1 to 3): a desktop with two GPUs, the CPU's integrated GPU (iGPU) plus a dedicated NVIDIA or AMD GPU, UEFI, VT-d / AMD-Vi enabled, and the monitor connected to the iGPU port.
+For GPU isolation (buttons 1 to 3): a desktop with two GPUs, the CPU's integrated GPU (iGPU) plus a dedicated NVIDIA or AMD GPU, UEFI, VT-d / AMD-Vi enabled, GRUB bootloader, and the monitor connected to the iGPU port.
 
 Configuration| Status
 Fedora laptop with a single Intel iGPU| VM-only workflow tested
-Desktop with iGPU + dedicated GPU| Not tested yet
+Ubuntu / Debian / Arch Linux| Supported in v1.1 (Phase 1 & Phase 2 multi-distro paths)
+Desktop with iGPU + dedicated GPU| Experimental / Not tested on dual-GPU hardware yet
 Real GPU isolation and attaching| Not tested on dual-GPU hardware
 AMD GPUs| Untested
 Two dedicated GPUs| Untested
@@ -98,7 +103,7 @@ Other Linux distributions| Unsupported
 
 🚀 Install & run
 
-One-click Fedora setup (recommended):
+One-click setup (Fedora, Ubuntu/Debian, and Arch Linux — recommended):
 
 ```bash
 git clone https://github.com/t11man/Wise-Linux-studio.git
@@ -107,17 +112,20 @@ chmod +x install.sh
 ./install.sh
 ```
 
-`install.sh` installs the required Fedora packages (`qemu-kvm`, `libvirt`, `virt-install`, `virt-viewer`, `xorriso`, `python3-tkinter`, `polkit`, `swtpm`, `edk2-ovmf`), enables `libvirtd`, ensures the `default` network is active and set to autostart, adds your user to `libvirt` and `kvm`, downloads `virtio-win.iso` if missing, and creates a desktop launcher. It never modifies GRUB, VFIO, or GPU drivers.
+`install.sh` auto-detects your distribution, installs the required KVM/libvirt/GUI packages (`dnf`, `apt-get`, or `pacman`), enables `libvirtd`, ensures the `default` network is active and set to autostart, adds your user to `libvirt` and `kvm`, downloads `virtio-win.iso` if missing, and creates a desktop launcher. It never modifies GRUB, VFIO, or GPU drivers.
 
 Manual setup / launch:
 
+- **Fedora**: `sudo dnf install -y @virtualization qemu-kvm libvirt virt-install virt-viewer xorriso python3-tkinter polkit swtpm edk2-ovmf curl`
+- **Ubuntu / Debian**: `sudo apt update && sudo apt install -y qemu-kvm libvirt-daemon-system libvirt-clients virtinst virt-viewer xorriso python3-tk swtpm swtpm-tools ovmf curl polkitd pkexec` (or `policykit-1` on older Ubuntu)
+- **Arch Linux**: `sudo pacman -S --needed qemu-full libvirt virt-install virt-viewer libisoburn tk polkit swtpm edk2-ovmf curl dnsmasq iptables-nft`
+
+Then run:
+
 ```bash
 chmod 755 *.sh      # the GUI refuses scripts that are group/world-writable
-sudo dnf install -y @virtualization qemu-kvm libvirt virt-install virt-viewer xorriso python3-tkinter polkit swtpm edk2-ovmf
 python3 wise_linux_gui.py
 ```
-
-Optional, for development: "sudo dnf install ShellCheck".
 
 Downloads
 
@@ -158,7 +166,7 @@ Treat GPU isolation as experimental until it has been tested and reviewed on rea
   - **System VM lifecycle**: `vm_builder.sh`, `vm_launch.sh`, and `Save & Pause VM` (`virsh managedsave`) require root to manage `qemu:///system` domains, stage ISOs under `/var/lib/libvirt/wise_isos`, and configure `/var/lib/libvirt/images`.
   - **Unprivileged by design**: `gpu_detect.sh` (hardware scan) and `virt-viewer` (running under non-destructive `systemd-inhibit` on Wayland/X11) run strictly as your normal user without root privileges.
 - **100% local & zero telemetry**: Wise Linux Studio has no telemetry, analytics, or hidden background network calls. The only host network request is the optional download of the official Fedora `virtio-win.iso` during `install.sh` setup (and inside the Windows guest, `Gaming Mode` downloads the official Steam installer).
-- **Platform & v1.0 scope**: v1.0 officially targets Fedora (`dnf`, `grubby`, `grub2-mkconfig`, `dracut`, `systemd`). `single_gpu_hooks.sh` is CLI-only in v1.0 (invoked via `sudo ./vm_launch.sh --single-gpu`, not wired into the GUI).
+- **Platform & v1.1 scope**: Officially supports Fedora, Ubuntu/Debian (and derivatives), and Arch Linux (and derivatives; automated Phase 1 kernel param setup requires GRUB rather than `systemd-boot`). `single_gpu_hooks.sh` remains CLI-only (invoked via `sudo ./vm_launch.sh --single-gpu`, not wired into the GUI).
 
 🆘 Recovery: the PC won't boot properly after GPU isolation
 
@@ -187,19 +195,20 @@ sudo reboot
 
 - Suspending the host while the VM runs froze the desktop during early testing. "systemd-inhibit" now prevents automatic suspend, but closing a laptop lid needs more testing.
 - Save & Pause VM is blocked when a GPU is passed through, because saving the state of a passed-through GPU is generally unsupported.
-- Boot arguments are applied with "grubby" (Fedora BLS entries) and "grub2-mkconfig". This has not been verified on real dual-GPU hardware.
+- Boot arguments are applied per distro (`grubby` + `grub2-mkconfig` on Fedora, `update-grub` on Ubuntu/Debian, `grub-mkconfig` on Arch GRUB). Dual-GPU passthrough has not been verified on real dual-GPU hardware yet.
 - Some AMD GPUs have a reset bug and may need a host reboot to come back.
 - GPU detection relies on "boot_vga". If your BIOS makes the dedicated GPU primary, the scanner may choose the other GPU. Always read the scan table.
 - The builder only attaches a GPU that is already bound to "vfio-pci". Isolate and reboot before building the VM.
 - Rebuilding the VM deletes the existing one (the GUI asks first).
 - Only English (en-US) Windows 11 ISOs with the Pro edition are supported.
-- Fedora only. Other distributions and init systems are not supported.
+- Supported distro families are Fedora, Ubuntu/Debian, and Arch Linux; other distributions/init systems are unsupported.
 
 📁 Project layout
 
 File| Purpose
 "wise_linux_gui.py"| The graphical interface
-"install.sh"| One-click Fedora dependency, libvirt, virtio-win.iso, and launcher setup
+"distro_detect.sh"| Reusable host OS classifier (`fedora`, `debian`, `arch`, `unsupported`)
+"install.sh"| One-click multi-distro dependency, libvirt, virtio-win.iso, and launcher setup
 "gpu_detect.sh"| Read-only GPU and IOMMU scanner
 "iommu_enable.sh"| Adds the IOMMU kernel arguments only (button 2a)
 "grub_setup.sh"| Adds VFIO boot arguments, re-verifies hardware, keeps backups

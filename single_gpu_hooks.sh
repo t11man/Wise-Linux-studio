@@ -17,7 +17,7 @@ detect_display_manager() {
         unit=$(basename "$(readlink -f /etc/systemd/system/display-manager.service)")
     fi
     if [[ -z "$unit" ]]; then
-        for cand in sddm.service gdm.service lightdm.service; do
+        for cand in sddm.service gdm.service gdm3.service lightdm.service ly.service; do
             if systemctl is-active --quiet "$cand" 2>/dev/null; then
                 unit="$cand"
                 break
@@ -123,7 +123,7 @@ run_check() {
     local dm
     dm=$(detect_display_manager)
     if [[ -z "$dm" ]]; then
-        echo "[!] Could not detect your display manager (sddm/gdm/lightdm). Refusing."
+        echo "[!] Could not detect your display manager (sddm/gdm/gdm3/lightdm/ly). Refusing."
         return 1
     fi
 

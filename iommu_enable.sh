@@ -8,6 +8,19 @@ if [[ $EUID -ne 0 ]]; then
     exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+if [[ ! -f "$SCRIPT_DIR/distro_detect.sh" ]]; then
+    echo "[!] ERROR: Missing $SCRIPT_DIR/distro_detect.sh"
+    exit 1
+fi
+# shellcheck source=distro_detect.sh
+. "$SCRIPT_DIR/distro_detect.sh"
+DISTRO=$(detect_distro)
+if [[ "$DISTRO" == "unsupported" ]]; then
+    echo "[!] ERROR: Unsupported Linux distribution ($(get_distro_pretty_name))."
+    exit 1
+fi
+
 CPU_VENDOR=$(awk -F: '/vendor_id/ {print $2; exit}' /proc/cpuinfo | tr -d ' ')
 if [[ "$CPU_VENDOR" == "GenuineIntel" ]]; then
     IOMMU_FLAG="intel_iommu=on"
@@ -18,6 +31,13 @@ else
     exit 1
 fi
 
+if [[ "$DISTRO" == "arch" ]] && [[ -f /boot/loader/loader.conf || -f /efi/loader/loader.conf ]] && [[ ! -f /boot/grub/grub.cfg ]]; then
+    echo "[!] ERROR: systemd-boot detected on Arch Linux."
+    echo "[!] Automated kernel parameter setup on Arch supports GRUB only."
+    echo "[*] To enable IOMMU manually on systemd-boot, add '${IOMMU_FLAG} iommu=pt' to /boot/loader/entries/*.conf"
+    exit 1
+fi
+
 GRUB_FILE="/etc/default/grub"
 if [[ ! -f "$GRUB_FILE" ]]; then
     echo "[!] ERROR: $GRUB_FILE not found."
@@ -25,17 +45,30 @@ if [[ ! -f "$GRUB_FILE" ]]; then
 fi
 
 detect_grub_cfg() {
-    if [[ -f /boot/grub2/grub.cfg ]]; then
-        echo "/boot/grub2/grub.cfg"
-    elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
-        if grep -q 'configfile' /boot/efi/EFI/fedora/grub.cfg 2>/dev/null && [[ -d /boot/grub2 ]]; then
-            echo "/boot/grub2/grub.cfg"
-        else
-            echo "/boot/efi/EFI/fedora/grub.cfg"
-        fi
-    else
-        echo ""
-    fi
+    case "$DISTRO" in
+        fedora)
+            if [[ -f /boot/grub2/grub.cfg ]]; then
+                echo "/boot/grub2/grub.cfg"
+            elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
+                if grep -q 'configfile' /boot/efi/EFI/fedora/grub.cfg 2>/dev/null && [[ -d /boot/grub2 ]]; then
+                    echo "/boot/grub2/grub.cfg"
+                else
+                    echo "/boot/efi/EFI/fedora/grub.cfg"
+                fi
+            else
+                echo ""
+            fi
+            ;;
+        debian|arch)
+            if [[ -f /boot/grub/grub.cfg ]]; then
+                echo "/boot/grub/grub.cfg"
+            elif [[ -f /boot/grub2/grub.cfg ]]; then
+                echo "/boot/grub2/grub.cfg"
+            else
+                echo ""
+            fi
+            ;;
+    esac
 }
 
 GRUB_CFG=$(detect_grub_cfg)
@@ -58,6 +91,7 @@ fi
 # Temporary snapshot for immediate rollback if this run fails
 RUN_BACKUP=$(mktemp "${STATE_DIR}/grub.run.bak.XXXXXX")
 cp -pf "$GRUB_FILE" "$RUN_BACKUP"
+cp -pf "$GRUB_FILE" "${STATE_DIR}/grub.default.bak.$(date +%s)"
 
 HAD_IOMMU_FLAG=0
 HAD_IOMMU_PT=0
@@ -71,13 +105,27 @@ rollback() {
         cat "$RUN_BACKUP" > "$GRUB_FILE"
         rm -f "$RUN_BACKUP"
     fi
-    if command -v grubby >/dev/null 2>&1; then
-        local remove_list="intel_iommu=on amd_iommu=on"
-        (( HAD_IOMMU_PT == 0 )) && remove_list="${remove_list} iommu=pt"
-        grubby --update-kernel=ALL --remove-args="$remove_list" >/dev/null 2>&1 || true
-        (( HAD_IOMMU_FLAG == 1 )) && grubby --update-kernel=ALL --args="$IOMMU_FLAG" >/dev/null 2>&1 || true
-    fi
-    grub2-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+    case "$DISTRO" in
+        fedora)
+            if command -v grubby >/dev/null 2>&1; then
+                local remove_list="intel_iommu=on amd_iommu=on"
+                (( HAD_IOMMU_PT == 0 )) && remove_list="${remove_list} iommu=pt"
+                grubby --update-kernel=ALL --remove-args="$remove_list" >/dev/null 2>&1 || true
+                (( HAD_IOMMU_FLAG == 1 )) && grubby --update-kernel=ALL --args="$IOMMU_FLAG" >/dev/null 2>&1 || true
+            fi
+            grub2-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+            ;;
+        debian)
+            if command -v update-grub >/dev/null 2>&1; then
+                update-grub >/dev/null 2>&1 || true
+            else
+                grub-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+            fi
+            ;;
+        arch)
+            grub-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+            ;;
+    esac
     exit 1
 }
 trap rollback ERR
@@ -134,27 +182,49 @@ if ! grep -Eq "^[[:space:]]*GRUB_CMDLINE_LINUX=.*${IOMMU_FLAG}" "$GRUB_FILE"; th
     false
 fi
 
-echo "[*] Generating updated GRUB configuration at $GRUB_CFG..."
-grub2-mkconfig -o "$GRUB_CFG"
-
-# Update Fedora BLS entries directly via grubby (guarantees active boot entries get updated)
-if command -v grubby >/dev/null 2>&1; then
-    echo "[*] Updating Fedora BLS boot entries via grubby..."
-    grubby --update-kernel=ALL --remove-args="intel_iommu=on amd_iommu=on iommu=pt"
-    grubby --update-kernel=ALL --args="${ARGS}"
-fi
-
-# Verify active bootloader configuration contains the flag
 VERIFIED=0
-if [[ -d /boot/loader/entries ]] && compgen -G "/boot/loader/entries/*.conf" >/dev/null; then
-    if command -v grubby >/dev/null 2>&1 && grubby --info=DEFAULT 2>/dev/null | grep -q "$IOMMU_FLAG"; then
-        VERIFIED=1
-    elif grep -rq "$IOMMU_FLAG" /boot/loader/entries/*.conf 2>/dev/null; then
-        VERIFIED=1
-    fi
-elif grep -q "$IOMMU_FLAG" "$GRUB_CFG" 2>/dev/null; then
-    VERIFIED=1
-fi
+case "$DISTRO" in
+    fedora)
+        echo "[*] Generating updated GRUB configuration at $GRUB_CFG..."
+        grub2-mkconfig -o "$GRUB_CFG"
+
+        # Update Fedora BLS entries directly via grubby (guarantees active boot entries get updated)
+        if command -v grubby >/dev/null 2>&1; then
+            echo "[*] Updating Fedora BLS boot entries via grubby..."
+            grubby --update-kernel=ALL --remove-args="intel_iommu=on amd_iommu=on iommu=pt"
+            grubby --update-kernel=ALL --args="${ARGS}"
+        fi
+
+        # Verify active bootloader configuration contains the flag
+        if [[ -d /boot/loader/entries ]] && compgen -G "/boot/loader/entries/*.conf" >/dev/null; then
+            if command -v grubby >/dev/null 2>&1 && grubby --info=DEFAULT 2>/dev/null | grep -q "$IOMMU_FLAG"; then
+                VERIFIED=1
+            elif grep -rq "$IOMMU_FLAG" /boot/loader/entries/*.conf 2>/dev/null; then
+                VERIFIED=1
+            fi
+        elif grep -q "$IOMMU_FLAG" "$GRUB_CFG" 2>/dev/null; then
+            VERIFIED=1
+        fi
+        ;;
+    debian)
+        echo "[*] Regenerating GRUB configuration via update-grub..."
+        if command -v update-grub >/dev/null 2>&1; then
+            update-grub
+        else
+            grub-mkconfig -o "$GRUB_CFG"
+        fi
+        if grep -q "$IOMMU_FLAG" "$GRUB_CFG" 2>/dev/null; then
+            VERIFIED=1
+        fi
+        ;;
+    arch)
+        echo "[*] Regenerating GRUB configuration at $GRUB_CFG..."
+        grub-mkconfig -o "$GRUB_CFG"
+        if grep -q "$IOMMU_FLAG" "$GRUB_CFG" 2>/dev/null; then
+            VERIFIED=1
+        fi
+        ;;
+esac
 
 if [[ "$VERIFIED" -ne 1 ]]; then
     echo "[!] Verification failed: Active boot entries do not contain $IOMMU_FLAG."

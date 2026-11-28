@@ -12,6 +12,18 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 EXPECTED_BDF="${1:-}"
 EXPECTED_IDS="${2:-}"
 
+if [[ ! -f "$SCRIPT_DIR/distro_detect.sh" ]]; then
+    echo "[!] ERROR: Missing $SCRIPT_DIR/distro_detect.sh"
+    exit 1
+fi
+# shellcheck source=distro_detect.sh
+. "$SCRIPT_DIR/distro_detect.sh"
+DISTRO=$(detect_distro)
+if [[ "$DISTRO" == "unsupported" ]]; then
+    echo "[!] ERROR: Unsupported Linux distribution ($(get_distro_pretty_name))."
+    exit 1
+fi
+
 if [[ ! -f "$SCRIPT_DIR/gpu_detect.sh" ]]; then
     echo "[!] ERROR: Missing $SCRIPT_DIR/gpu_detect.sh"
     exit 1
@@ -70,6 +82,14 @@ else
     exit 1
 fi
 
+if [[ "$DISTRO" == "arch" ]] && [[ -f /boot/loader/loader.conf || -f /efi/loader/loader.conf ]] && [[ ! -f /boot/grub/grub.cfg ]]; then
+    echo "[!] ERROR: systemd-boot detected on Arch Linux."
+    echo "[!] Automated kernel parameter setup on Arch supports GRUB only."
+    echo "[*] To enable VFIO manually on systemd-boot, add to /boot/loader/entries/*.conf:"
+    echo "    ${IOMMU_FLAG} iommu=pt rd.driver.pre=vfio-pci vfio-pci.ids=${DETECTED_IDS}"
+    exit 1
+fi
+
 GRUB_FILE="/etc/default/grub"
 if [[ ! -f "$GRUB_FILE" ]]; then
     echo "[!] ERROR: $GRUB_FILE not found."
@@ -77,17 +97,30 @@ if [[ ! -f "$GRUB_FILE" ]]; then
 fi
 
 detect_grub_cfg() {
-    if [[ -f /boot/grub2/grub.cfg ]]; then
-        echo "/boot/grub2/grub.cfg"
-    elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
-        if grep -q 'configfile' /boot/efi/EFI/fedora/grub.cfg 2>/dev/null && [[ -d /boot/grub2 ]]; then
-            echo "/boot/grub2/grub.cfg"
-        else
-            echo "/boot/efi/EFI/fedora/grub.cfg"
-        fi
-    else
-        echo ""
-    fi
+    case "$DISTRO" in
+        fedora)
+            if [[ -f /boot/grub2/grub.cfg ]]; then
+                echo "/boot/grub2/grub.cfg"
+            elif [[ -f /boot/efi/EFI/fedora/grub.cfg ]]; then
+                if grep -q 'configfile' /boot/efi/EFI/fedora/grub.cfg 2>/dev/null && [[ -d /boot/grub2 ]]; then
+                    echo "/boot/grub2/grub.cfg"
+                else
+                    echo "/boot/efi/EFI/fedora/grub.cfg"
+                fi
+            else
+                echo ""
+            fi
+            ;;
+        debian|arch)
+            if [[ -f /boot/grub/grub.cfg ]]; then
+                echo "/boot/grub/grub.cfg"
+            elif [[ -f /boot/grub2/grub.cfg ]]; then
+                echo "/boot/grub2/grub.cfg"
+            else
+                echo ""
+            fi
+            ;;
+    esac
 }
 
 GRUB_CFG=$(detect_grub_cfg)
@@ -109,6 +142,7 @@ fi
 
 RUN_BACKUP=$(mktemp "${STATE_DIR}/grub.vfio.run.bak.XXXXXX")
 cp -pf "$GRUB_FILE" "$RUN_BACKUP"
+cp -pf "$GRUB_FILE" "${STATE_DIR}/grub.default.bak.$(date +%s)"
 
 HAD_IOMMU_FLAG=0
 HAD_IOMMU_PT=0
@@ -132,7 +166,21 @@ rollback() {
         rm -f "$RUN_BACKUP"
     fi
     if (( MKCONFIG_TOUCHED == 1 )); then
-        grub2-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+        case "$DISTRO" in
+            fedora)
+                grub2-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+                ;;
+            debian)
+                if command -v update-grub >/dev/null 2>&1; then
+                    update-grub >/dev/null 2>&1 || true
+                else
+                    grub-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+                fi
+                ;;
+            arch)
+                grub-mkconfig -o "$GRUB_CFG" >/dev/null 2>&1 || true
+                ;;
+        esac
     fi
     if (( GRUBBY_TOUCHED == 1 )) && command -v grubby >/dev/null 2>&1; then
         local remove_list="vfio-pci.ids=${DETECTED_IDS}"
@@ -200,37 +248,63 @@ if ! grep -Eq "^[[:space:]]*GRUB_CMDLINE_LINUX=.*vfio-pci\.ids=${DETECTED_IDS}([
     false
 fi
 
-echo "[*] Generating updated GRUB configuration at $GRUB_CFG..."
-MKCONFIG_TOUCHED=1
-grub2-mkconfig -o "$GRUB_CFG"
-
-# Update Fedora BLS entries directly via grubby (after grub2-mkconfig so BLS remains authoritative)
-if command -v grubby >/dev/null 2>&1; then
-    echo "[*] Updating Fedora BLS boot entries via grubby..."
-    GRUBBY_TOUCHED=1
-    OLD_VFIO_ARGS=$(grubby --info=ALL 2>/dev/null | tr ' "' '\n' | awk '/^vfio-pci\.ids=/ && !seen[$0]++ {printf "%s%s", (n++ ? " " : ""), $0}')
-    if [[ -n "$OLD_VFIO_ARGS" ]]; then
-        grubby --update-kernel=ALL --remove-args="$OLD_VFIO_ARGS"
-    fi
-    grubby --update-kernel=ALL --remove-args="intel_iommu=on intel_iommu=off amd_iommu=on amd_iommu=off iommu=pt iommu=off rd.driver.pre=vfio-pci"
-    grubby --update-kernel=ALL --args="${VFIO_ARGS}"
-fi
-
-# Verify active bootloader configuration contains vfio-pci.ids and IOMMU flag
 VERIFIED_OUTPUT=0
-if [[ -d /boot/loader/entries ]] && compgen -G "/boot/loader/entries/*.conf" >/dev/null; then
-    if command -v grubby >/dev/null 2>&1; then
-        DEFAULT_INFO=$(grubby --info=DEFAULT 2>/dev/null || true)
-        if grep -Eq "(^|[[:space:]\"])vfio-pci\.ids=${DETECTED_IDS}([[:space:]\"]|$)" <<< "$DEFAULT_INFO" && \
-           grep -Eq "(^|[[:space:]\"])${IOMMU_FLAG}([[:space:]\"]|$)" <<< "$DEFAULT_INFO"; then
+case "$DISTRO" in
+    fedora)
+        echo "[*] Generating updated GRUB configuration at $GRUB_CFG..."
+        MKCONFIG_TOUCHED=1
+        grub2-mkconfig -o "$GRUB_CFG"
+
+        # Update Fedora BLS entries directly via grubby (after grub2-mkconfig so BLS remains authoritative)
+        if command -v grubby >/dev/null 2>&1; then
+            echo "[*] Updating Fedora BLS boot entries via grubby..."
+            GRUBBY_TOUCHED=1
+            OLD_VFIO_ARGS=$(grubby --info=ALL 2>/dev/null | tr ' "' '\n' | awk '/^vfio-pci\.ids=/ && !seen[$0]++ {printf "%s%s", (n++ ? " " : ""), $0}')
+            if [[ -n "$OLD_VFIO_ARGS" ]]; then
+                grubby --update-kernel=ALL --remove-args="$OLD_VFIO_ARGS"
+            fi
+            grubby --update-kernel=ALL --remove-args="intel_iommu=on intel_iommu=off amd_iommu=on amd_iommu=off iommu=pt iommu=off rd.driver.pre=vfio-pci"
+            grubby --update-kernel=ALL --args="${VFIO_ARGS}"
+        fi
+
+        # Verify active bootloader configuration contains vfio-pci.ids and IOMMU flag
+        if [[ -d /boot/loader/entries ]] && compgen -G "/boot/loader/entries/*.conf" >/dev/null; then
+            if command -v grubby >/dev/null 2>&1; then
+                DEFAULT_INFO=$(grubby --info=DEFAULT 2>/dev/null || true)
+                if grep -Eq "(^|[[:space:]\"])vfio-pci\.ids=${DETECTED_IDS}([[:space:]\"]|$)" <<< "$DEFAULT_INFO" && \
+                   grep -Eq "(^|[[:space:]\"])${IOMMU_FLAG}([[:space:]\"]|$)" <<< "$DEFAULT_INFO"; then
+                    VERIFIED_OUTPUT=1
+                fi
+            elif grep -Erq "(^|[[:space:]])vfio-pci\.ids=${DETECTED_IDS}([[:space:]]|$)" /boot/loader/entries/*.conf 2>/dev/null; then
+                VERIFIED_OUTPUT=1
+            fi
+        elif grep -Eq "(^|[[:space:]\"])vfio-pci\.ids=${DETECTED_IDS}([[:space:]\"]|$)" "$GRUB_CFG" 2>/dev/null; then
             VERIFIED_OUTPUT=1
         fi
-    elif grep -Erq "(^|[[:space:]])vfio-pci\.ids=${DETECTED_IDS}([[:space:]]|$)" /boot/loader/entries/*.conf 2>/dev/null; then
-        VERIFIED_OUTPUT=1
-    fi
-elif grep -Eq "(^|[[:space:]\"])vfio-pci\.ids=${DETECTED_IDS}([[:space:]\"]|$)" "$GRUB_CFG" 2>/dev/null; then
-    VERIFIED_OUTPUT=1
-fi
+        ;;
+    debian)
+        echo "[*] Regenerating GRUB configuration via update-grub..."
+        MKCONFIG_TOUCHED=1
+        if command -v update-grub >/dev/null 2>&1; then
+            update-grub
+        else
+            grub-mkconfig -o "$GRUB_CFG"
+        fi
+        if grep -Eq "(^|[[:space:]\"])vfio-pci\.ids=${DETECTED_IDS}([[:space:]\"]|$)" "$GRUB_CFG" 2>/dev/null && \
+           grep -Eq "(^|[[:space:]\"])${IOMMU_FLAG}([[:space:]\"]|$)" "$GRUB_CFG" 2>/dev/null; then
+            VERIFIED_OUTPUT=1
+        fi
+        ;;
+    arch)
+        echo "[*] Regenerating GRUB configuration at $GRUB_CFG..."
+        MKCONFIG_TOUCHED=1
+        grub-mkconfig -o "$GRUB_CFG"
+        if grep -Eq "(^|[[:space:]\"])vfio-pci\.ids=${DETECTED_IDS}([[:space:]\"]|$)" "$GRUB_CFG" 2>/dev/null && \
+           grep -Eq "(^|[[:space:]\"])${IOMMU_FLAG}([[:space:]\"]|$)" "$GRUB_CFG" 2>/dev/null; then
+            VERIFIED_OUTPUT=1
+        fi
+        ;;
+esac
 
 if [[ "$VERIFIED_OUTPUT" -ne 1 ]]; then
     echo "[!] Verification failed: Active boot entries do not contain vfio-pci.ids=${DETECTED_IDS} and ${IOMMU_FLAG}."

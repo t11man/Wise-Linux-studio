@@ -18,6 +18,7 @@ class WiseLinuxGUI:
         self.root.configure(bg="#1e1e2e")
 
         self.script_dir = os.path.dirname(os.path.abspath(__file__))
+        self.distro, self.distro_name = self.detect_host_distro()
         self.candidate_bdf = None
         self.candidate_ids = None
         self.task_running = False
@@ -183,10 +184,42 @@ class WiseLinuxGUI:
         )
         self.log_area.pack(padx=15, pady=10, fill="both", expand=True)
 
-        self.log("[*] Wise Linux Studio Ready.")
+        self.log(f"[*] Wise Linux Studio Ready (Host: {self.distro_name}).")
         self.log("[*] Note: All changes inside Windows VM are automatically saved to disk.")
         self.log("[*] Start by clicking '1. Scan GPU' to check your hardware topology!\n")
         self.toggle_resource_inputs()
+
+    def detect_host_distro(self):
+        os_id = ""
+        os_like = ""
+        pretty = "Linux"
+        try:
+            with open("/etc/os-release", "r") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or "=" not in line or line.startswith("#"):
+                        continue
+                    k, v = line.split("=", 1)
+                    v = v.strip().strip('"').strip("'")
+                    if k == "ID":
+                        os_id = v.lower()
+                    elif k == "ID_LIKE":
+                        os_like = v.lower()
+                    elif k == "PRETTY_NAME":
+                        pretty = v
+                    elif k == "NAME" and pretty == "Linux":
+                        pretty = v
+        except Exception:
+            pass
+
+        likes = os_like.split()
+        if os_id == "fedora" or "fedora" in likes:
+            return "fedora", pretty
+        if os_id in ("debian", "ubuntu", "linuxmint", "pop", "elementary", "zorin") or any(x in likes for x in ("debian", "ubuntu")):
+            return "debian", pretty
+        if os_id in ("arch", "endeavouros", "manjaro", "cachyos", "garuda") or "arch" in likes:
+            return "arch", pretty
+        return "unsupported", pretty
 
     def get_host_total_ram_mb(self):
         try:
@@ -230,7 +263,7 @@ class WiseLinuxGUI:
             messagebox.showerror(
                 "Insufficient Host RAM",
                 f"Host RAM is only {host_ram_mb} MB (~{round(host_ram_mb / 1024, 1)} GB).\n\n"
-                "Wise Linux requires at least 8 GB total host RAM (12 GB+ recommended) to run Windows 11 safely alongside Fedora."
+                f"Wise Linux requires at least 8 GB total host RAM (12 GB+ recommended) to run Windows 11 safely alongside {self.distro_name}."
             )
             return None
 
@@ -257,7 +290,7 @@ class WiseLinuxGUI:
                 messagebox.showerror(
                     "RAM Headroom Safety",
                     f"Host has {round(host_ram_mb / 1024, 1)} GB total RAM.\n\n"
-                    f"To guarantee at least 3 GB of RAM for Fedora, the VM can use at most {max_safe_gb} GB RAM.\n"
+                    f"To guarantee at least 3 GB of RAM for {self.distro_name} (host), the VM can use at most {max_safe_gb} GB RAM.\n"
                     f"You requested: {ram_val} GB."
                 )
                 return None
@@ -303,7 +336,13 @@ class WiseLinuxGUI:
 
     def open_virt_viewer(self):
         if not shutil.which("virt-viewer"):
-            self.log("[!] Error: 'virt-viewer' is not installed. Install it with: sudo dnf install virt-viewer")
+            install_hints = {
+                "fedora": "sudo dnf install virt-viewer",
+                "debian": "sudo apt install virt-viewer",
+                "arch": "sudo pacman -S virt-viewer",
+            }
+            hint = install_hints.get(self.distro, "install the 'virt-viewer' package")
+            self.log(f"[!] Error: 'virt-viewer' is not installed. Install it with: {hint}")
             return False
         viewer_cmd = ["virt-viewer", "--connect", "qemu:///system", "--reconnect", "WiseGhost_Win11"]
         if shutil.which("systemd-inhibit"):

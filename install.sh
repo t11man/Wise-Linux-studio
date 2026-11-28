@@ -1,16 +1,27 @@
 #!/bin/bash
-# Wise Linux Studio - One-Click Fedora Setup Script
+# Wise Linux Studio - One-Click Multi-Distro Setup Script
+# Supports: Fedora, Ubuntu/Debian (and derivatives), and Arch Linux (and derivatives).
 # Installs dependencies, enables libvirt/KVM, configures the 'default' network,
 # adds the current user to libvirt/kvm groups, fetches virtio-win.iso if missing,
 # and installs a desktop launcher.
 #
-# SAFETY: This script NEVER modifies GRUB, BLS, dracut, VFIO, IOMMU, or GPU drivers.
+# SAFETY: This script NEVER modifies GRUB, BLS, dracut/initramfs/mkinitcpio, VFIO, IOMMU, or GPU drivers.
 set -euo pipefail
 export LC_ALL=C
 
 SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 VIRTIO_ISO="${SCRIPT_DIR}/virtio-win.iso"
 VIRTIO_URL="https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso"
+
+if [[ ! -f "${SCRIPT_DIR}/distro_detect.sh" ]]; then
+    echo "[!] Error: Missing helper ${SCRIPT_DIR}/distro_detect.sh"
+    exit 1
+fi
+# shellcheck source=distro_detect.sh
+. "${SCRIPT_DIR}/distro_detect.sh"
+
+DISTRO="$(detect_distro)"
+DISTRO_PRETTY="$(get_distro_pretty_name)"
 
 # Determine the real non-root desktop user (handles both `./install.sh` and `sudo ./install.sh`)
 if [[ $EUID -eq 0 ]]; then
@@ -27,40 +38,90 @@ if [[ -n "$TARGET_USER" ]] && [[ "$TARGET_USER" != "root" ]]; then
 fi
 
 echo "============================================================"
-echo " Wise Linux Studio - Fedora v1.0 Setup"
+echo " Wise Linux Studio - Setup (${DISTRO_PRETTY})"
 echo "============================================================"
 
-# 1. Verify Fedora & dnf
-if [[ -r /etc/os-release ]]; then
-    # shellcheck disable=SC1091
-    . /etc/os-release
-    if [[ "${ID:-}" != "fedora" ]] && [[ " ${ID_LIKE:-} " != *" fedora "* ]]; then
-        echo "[!] Error: Wise Linux Studio officially supports Fedora only (detected: ${ID:-unknown})."
+# 1 & 2. Verify supported distro and install required packages (idempotent)
+case "$DISTRO" in
+    fedora)
+        if ! command -v dnf >/dev/null 2>&1; then
+            echo "[!] Error: 'dnf' package manager not found."
+            exit 1
+        fi
+        PACKAGES=(
+            qemu-kvm
+            libvirt
+            virt-install
+            virt-viewer
+            xorriso
+            python3-tkinter
+            polkit
+            swtpm
+            edk2-ovmf
+            curl
+        )
+        echo "[*] Installing required Fedora packages..."
+        $SUDO dnf install -y "${PACKAGES[@]}"
+        ;;
+    debian)
+        if ! command -v apt-get >/dev/null 2>&1; then
+            echo "[!] Error: 'apt-get' package manager not found."
+            exit 1
+        fi
+        DEBIAN_PACKAGES=(
+            qemu-kvm
+            libvirt-daemon-system
+            libvirt-clients
+            virtinst
+            virt-viewer
+            xorriso
+            python3-tk
+            swtpm
+            swtpm-tools
+            ovmf
+            curl
+        )
+        echo "[*] Updating apt package index..."
+        $SUDO apt-get update
+        # Handle polkitd/pkexec (Ubuntu 24.04+ / Debian 12+) vs policykit-1 (older Ubuntu/Debian)
+        if apt-cache show pkexec >/dev/null 2>&1 && apt-cache show polkitd >/dev/null 2>&1; then
+            DEBIAN_PACKAGES+=(polkitd pkexec)
+        elif apt-cache show policykit-1 >/dev/null 2>&1; then
+            DEBIAN_PACKAGES+=(policykit-1)
+        elif apt-cache show pkexec >/dev/null 2>&1; then
+            DEBIAN_PACKAGES+=(pkexec)
+        fi
+        echo "[*] Installing required Ubuntu/Debian packages..."
+        $SUDO apt-get install -y "${DEBIAN_PACKAGES[@]}"
+        ;;
+    arch)
+        if ! command -v pacman >/dev/null 2>&1; then
+            echo "[!] Error: 'pacman' package manager not found."
+            exit 1
+        fi
+        ARCH_PACKAGES=(
+            qemu-full
+            libvirt
+            virt-install
+            virt-viewer
+            libisoburn
+            tk
+            polkit
+            swtpm
+            edk2-ovmf
+            curl
+            dnsmasq
+            iptables-nft
+        )
+        echo "[*] Installing required Arch Linux packages..."
+        $SUDO pacman -S --needed --noconfirm "${ARCH_PACKAGES[@]}"
+        ;;
+    *)
+        echo "[!] Error: Unsupported Linux distribution (${DISTRO_PRETTY})."
+        echo "[*] Wise Linux Studio officially supports: Fedora, Ubuntu/Debian (Mint, Pop!_OS), and Arch Linux (EndeavourOS, Manjaro, CachyOS)."
         exit 1
-    fi
-fi
-
-if ! command -v dnf >/dev/null 2>&1; then
-    echo "[!] Error: 'dnf' package manager not found. This installer requires Fedora."
-    exit 1
-fi
-
-# 2. Install required virtualization, GUI, and ISO packages (idempotent)
-PACKAGES=(
-    qemu-kvm
-    libvirt
-    virt-install
-    virt-viewer
-    xorriso
-    python3-tkinter
-    polkit
-    swtpm
-    edk2-ovmf
-    curl
-)
-
-echo "[*] Installing required Fedora packages..."
-$SUDO dnf install -y "${PACKAGES[@]}"
+        ;;
+esac
 
 # 3. Enable and start libvirtd (with modular daemon fallback on modern Fedora)
 echo "[*] Enabling and starting libvirt virtualization services..."
@@ -159,7 +220,7 @@ if [[ -n "$USER_HOME" ]] && [[ -d "$USER_HOME" ]]; then
 [Desktop Entry]
 Type=Application
 Name=Wise Linux Studio
-Comment=Run Windows 11 on Fedora (Creator & Gaming Studio)
+Comment=Run Windows 11 on Linux (Creator & Gaming Studio)
 Exec=python3 ${SCRIPT_DIR}/wise_linux_gui.py
 Path=${SCRIPT_DIR}
 Icon=virt-manager
