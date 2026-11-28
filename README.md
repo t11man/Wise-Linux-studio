@@ -224,4 +224,4 @@ When you open an issue, please include:
 
 📜 License
 
-MIT, see "LICENSE" (LICENSE). Provided as is, with no warranty. You use it at your own risk.
+ see "LICENSE" (LICENSE). Provided as is, with no warranty. You use it at your own risk.
