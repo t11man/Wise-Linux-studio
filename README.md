@@ -2,13 +2,17 @@ Wise Linux Studio
 
 Run Windows 11 on Linux (Fedora, Ubuntu/Debian, and Arch Linux) from one simple window — built for Creators (Adobe, 3D, Office) and Gamers, with experimental GPU passthrough preparation.
 
-"status" (https://img.shields.io/badge/status-v1.1--dev-blue) "platform" (https://img.shields.io/badge/platform-Fedora%20%7C%20Ubuntu%2FDebian%20%7C%20Arch-51A2DA) "license" (https://img.shields.io/badge/license-MIT-blue)
+[![Status](https://img.shields.io/badge/status-v1.1.0-blue)](https://github.com/t11man/Wise-Linux-studio)
 
-Wise Linux Studio is a small GUI (Python/Tkinter + shell scripts) that builds and runs a Windows 11 virtual machine on **Fedora, Ubuntu/Debian, and Arch Linux** using libvirt, QEMU and KVM, with a fully unattended install. On desktops with two GPUs it can also prepare a dedicated GPU for VFIO passthrough.
+[![Platform](https://img.shields.io/badge/platform-Fedora%20%7C%20Ubuntu%2FDebian%20%7C%20Arch-51A2DA)](https://github.com/t11man/Wise-Linux-studio)
+
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](https://www.gnu.org/licenses/gpl-3.0.html)
+
+Wise Linux Studio is an GUI (Python/Tkinter + shell scripts) that builds and runs a Windows 11 virtual machine on **Fedora, Ubuntu/Debian, and Arch Linux** using libvirt, QEMU and KVM, with a fully unattended install. On desktops with two GPUs it can also prepare a dedicated GPU for VFIO passthrough.
 
 Linux already has powerful tools for virtualization and GPU passthrough, but they are scattered and complicated to configure. This project puts the essential steps in one window, with safety checks and a restore button.
 
-«🧪 Early beta (v0.1). The VM-only workflow (buttons 5 and 6) is the main usable feature. GPU isolation (buttons 1 to 3) edits your boot configuration as root, is experimental, and has not been tested on real dual-GPU hardware yet. Please read the Safety & status section before using it.»
+(v1.1.0). The VM-only workflow (buttons 5 and 6) is the main usable feature. GPU isolation (buttons 1 to 3) edits your boot configuration as root, is experimental, and has not been tested on real dual-GPU hardware yet. Please read the Safety & status section before using it.»
 
 ✨ Features
 
