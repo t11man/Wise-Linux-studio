@@ -202,6 +202,8 @@ update_grub_cmdline() {
     local tmp_file
     tmp_file=$(mktemp "${STATE_DIR}/grub.tmp.XXXXXX")
     local found=0
+    local w
+    local -a words=() keep=()
 
     while IFS= read -r line || [[ -n "$line" ]]; do
         if [[ "$line" =~ ^[[:space:]]*GRUB_CMDLINE_LINUX=(.*)$ ]]; then
@@ -213,14 +215,23 @@ update_grub_cmdline() {
                 raw_val="${BASH_REMATCH[1]}"
             fi
 
-            raw_val=$(printf '%s\n' "$raw_val" | sed -E '
-                s/^[[:space:]]+//; s/[[:space:]]+$//
-                :a
-                s/^(intel_iommu=(on|off)|amd_iommu=(on|off)|iommu=(pt|off)|rd\.driver\.pre=vfio-pci|vfio-pci\.ids=[^[:space:]]+)([[:space:]]+|$)//
-                s/[[:space:]]+(intel_iommu=(on|off)|amd_iommu=(on|off)|iommu=(pt|off)|rd\.driver\.pre=vfio-pci|vfio-pci\.ids=[^[:space:]]+)([[:space:]]|$)/\3/
-                ta
-                s/^[[:space:]]+//; s/[[:space:]]+$//
-            ')
+            words=()
+            keep=()
+            IFS=$' \t' read -r -a words <<< "$raw_val"
+            if (( ${#words[@]} > 0 )); then
+                for w in "${words[@]}"; do
+                    case "$w" in
+                        ""|intel_iommu=*|amd_iommu=*|iommu=pt|iommu=off|rd.driver.pre=vfio-pci|vfio-pci.ids=*) ;;
+                        *) keep+=("$w") ;;
+                    esac
+                done
+            fi
+            if (( ${#keep[@]} > 0 )); then
+                printf -v raw_val '%s ' "${keep[@]}"
+                raw_val="${raw_val% }"
+            else
+                raw_val=""
+            fi
 
             if [[ -n "$raw_val" ]]; then
                 printf 'GRUB_CMDLINE_LINUX="%s %s"\n' "$new_flags" "$raw_val" >> "$tmp_file"
@@ -238,6 +249,39 @@ update_grub_cmdline() {
 
     cat "$tmp_file" > "$file"
     rm -f "$tmp_file"
+
+    # Post-write safety check: verify every preserved original non-VFIO word remains intact as a whole word
+    if (( ${#keep[@]} > 0 )); then
+        local check_line="" written_raw="" orig_w w_out matched
+        local -a written_words=()
+        while IFS= read -r check_line || [[ -n "$check_line" ]]; do
+            if [[ "$check_line" =~ ^[[:space:]]*GRUB_CMDLINE_LINUX=(.*)$ ]]; then
+                written_raw="${BASH_REMATCH[1]}"
+                if [[ "$written_raw" =~ ^\"(.*)\"[[:space:]]*$ ]]; then
+                    written_raw="${BASH_REMATCH[1]}"
+                elif [[ "$written_raw" =~ ^\'(.*)\'[[:space:]]*$ ]]; then
+                    written_raw="${BASH_REMATCH[1]}"
+                fi
+            fi
+        done < "$file"
+
+        IFS=$' \t' read -r -a written_words <<< "$written_raw"
+        for orig_w in "${keep[@]}"; do
+            matched=0
+            if (( ${#written_words[@]} > 0 )); then
+                for w_out in "${written_words[@]}"; do
+                    if [[ "$w_out" == "$orig_w" ]]; then
+                        matched=1
+                        break
+                    fi
+                done
+            fi
+            if (( matched == 0 )); then
+                echo "[!] Verification failed: Preserved kernel parameter '$orig_w' is missing or altered in $file."
+                return 1
+            fi
+        done
+    fi
 }
 
 VFIO_ARGS="${IOMMU_FLAG} iommu=pt rd.driver.pre=vfio-pci vfio-pci.ids=${DETECTED_IDS}"
