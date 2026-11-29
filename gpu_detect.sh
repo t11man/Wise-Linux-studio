@@ -3,24 +3,38 @@
 set -euo pipefail
 export LC_ALL=C
 
+SYSFS_ROOT="${WISE_SYSFS_ROOT:-/sys}"
+
 is_integrated_gpu() {
     local dev_path="$1" bdf="$2" desc="$3"
     local vendor bus
     vendor=$(cat "$dev_path/vendor" 2>/dev/null || echo "")
+    vendor="${vendor,,}"
+    vendor="${vendor//[[:space:]]/}"
     bus=$(echo "$bdf" | cut -d: -f2)
 
+    if [[ -z "$vendor" ]]; then
+        return 0
+    fi
     if [[ "$vendor" == "0x8086" ]] && [[ "$bus" == "00" ]]; then
         return 0
     fi
     if [[ "$vendor" == "0x1002" ]]; then
-        local amd_discrete='Navi|Radeon RX|Radeon PRO|Radeon Pro|Radeon VII|Polaris|Ellesmere|Baffin|Lexa|Hawaii|Tonga|Fiji'
-        local amd_integrated='Raphael|Phoenix|Rembrandt|Renoir|Cezanne|Barcelo|Lucienne|Picasso|Raven|Mendocino|Hawk|Strix|Granite|Radeon Graphics|Vega [0-9]+ Graphics'
-        if [[ "$desc" =~ $amd_integrated ]] && ! [[ "$desc" =~ $amd_discrete ]]; then
+        # Fail-closed allowlist: an AMD GPU (0x1002) is only treated as discrete if it explicitly
+        # matches a known discrete GPU family and does not match an integrated APU/graphics marker.
+        local amd_discrete='Navi|Radeon RX|Radeon PRO|Radeon Pro|Radeon VII|FirePro|Instinct|Radeon R9|Radeon R7 [234][0-9]{2}|Vega 56|Vega 64|Vega 10|Vega 20|Fury|Fiji|Polaris|Ellesmere|Baffin|Lexa|Hawaii|Tahiti|Tonga|Pitcairn|Bonaire'
+        local amd_integrated='Raphael|Phoenix|Rembrandt|Renoir|Cezanne|Barcelo|Lucienne|Picasso|Raven|Mendocino|Hawk|Strix|Granite|Kaveri|Carrizo|Bristol|Stoney|Mullins|Kabini|Temash|Richland|Trinity|Llano|Vega Mobile|Radeon Graphics|Vega [0-9]+ Graphics'
+        if [[ "$desc" =~ $amd_integrated ]] || ! [[ "$desc" =~ $amd_discrete ]]; then
             return 0
         fi
     fi
     return 1
 }
+
+LSPCI_AVAILABLE=0
+if command -v lspci >/dev/null 2>&1; then
+    LSPCI_AVAILABLE=1
+fi
 
 echo "[*] Scanning PCI bus for GPUs and mapping IOMMU groups..."
 echo ""
@@ -32,7 +46,7 @@ CANDIDATE_BDF=""
 TOTAL_GPUS=0
 CANDIDATE_COUNT=0
 
-for dev in /sys/bus/pci/devices/*; do
+for dev in "${SYSFS_ROOT}"/bus/pci/devices/*; do
     [[ -e "$dev/class" ]] || continue
     dev_class=$(cat "$dev/class")
 
@@ -50,11 +64,15 @@ for dev in /sys/bus/pci/devices/*; do
             fi
         fi
 
-        desc="Unknown GPU"
-        if command -v lspci >/dev/null 2>&1; then
+        desc="Unidentified GPU (lspci missing)"
+        desc_resolved=0
+        if (( LSPCI_AVAILABLE == 1 )); then
             raw_desc=$(lspci -s "$bdf" -nn 2>/dev/null || true)
             if [[ -n "$raw_desc" ]]; then
                 desc="${raw_desc#* }"
+                desc_resolved=1
+            else
+                desc="Unidentified GPU (lspci empty)"
             fi
         fi
 
@@ -62,7 +80,13 @@ for dev in /sys/bus/pci/devices/*; do
         status_msg="Host Display (Protected)"
 
         if [[ "$boot_vga" != "1" ]]; then
-            if is_integrated_gpu "$dev" "$bdf" "$desc"; then
+            if (( desc_resolved == 0 )); then
+                if (( LSPCI_AVAILABLE == 0 )); then
+                    status_msg="BLOCKED: lspci missing (required to safely classify GPUs)"
+                else
+                    status_msg="BLOCKED: Unresolvable PCI description (cannot classify safely)"
+                fi
+            elif is_integrated_gpu "$dev" "$bdf" "$desc"; then
                 status_msg="Integrated GPU (Skipped)"
             elif [[ "$iommu_group" == "N/A" ]]; then
                 status_msg="WARNING: IOMMU Disabled (Cannot Isolate)"
@@ -72,7 +96,7 @@ for dev in /sys/bus/pci/devices/*; do
                 missing_func_iommu=0
                 seen_foreign=""
 
-                for func in /sys/bus/pci/devices/"${slot_prefix}".*; do
+                for func in "${SYSFS_ROOT}"/bus/pci/devices/"${slot_prefix}".*; do
                     [[ -e "$func" ]] || continue
                     if [[ ! -e "$func/iommu_group" ]]; then
                         missing_func_iommu=1
@@ -116,7 +140,11 @@ done
 printf "%s\n" "----------------------------------------------------------------------------------------------------------------------------"
 
 if (( TOTAL_GPUS <= 1 )) || (( CANDIDATE_COUNT == 0 )); then
-    echo "[!] SAFETY LOCK: No isolatable secondary non-boot GPU found (or IOMMU is disabled in BIOS/Kernel)."
+    if (( LSPCI_AVAILABLE == 0 )); then
+        echo "[!] SAFETY LOCK: 'lspci' is required to safely classify GPUs, or no isolatable secondary non-boot GPU found."
+    else
+        echo "[!] SAFETY LOCK: No isolatable secondary non-boot GPU found (or IOMMU is disabled in BIOS/Kernel)."
+    fi
     echo "[*] Read-only scan complete. Nothing written to disk."
     exit 0
 fi
@@ -130,10 +158,17 @@ fi
 # Extract unique PCI IDs in the candidate GPU slot (Video + Audio functions)
 SLOT_PREFIX="${CANDIDATE_BDF%.*}"
 ID_LIST=""
-for func in /sys/bus/pci/devices/"${SLOT_PREFIX}".*; do
-    [[ -e "$func/vendor" ]] && [[ -e "$func/device" ]] || continue
-    v=$(sed 's/^0x//' "$func/vendor")
-    d=$(sed 's/^0x//' "$func/device")
+for func in "${SYSFS_ROOT}"/bus/pci/devices/"${SLOT_PREFIX}".*; do
+    [[ -r "$func/vendor" ]] && [[ -r "$func/device" ]] || continue
+    v=$(<"$func/vendor") || continue
+    d=$(<"$func/device") || continue
+    v="${v,,}"
+    d="${d,,}"
+    v="${v#0x}"
+    d="${d#0x}"
+    v="${v//[[:space:]]/}"
+    d="${d//[[:space:]]/}"
+    [[ -n "$v" && -n "$d" ]] || continue
     pair="${v}:${d}"
     case ",${ID_LIST}," in
         *",${pair},"*) continue ;;
@@ -145,6 +180,35 @@ if [[ -z "$ID_LIST" ]]; then
     echo "[!] SAFETY LOCK: Failed to read PCI vendor/device IDs for $CANDIDATE_BDF."
     exit 0
 fi
+
+# Duplicate PCI ID collision safety lock: vfio-pci.ids binds globally by vendor:device ID,
+# so another device outside the candidate slot with a matching ID would also be captured.
+IFS=',' read -r -a id_pairs <<< "${ID_LIST,,}"
+for dev in "${SYSFS_ROOT}"/bus/pci/devices/*; do
+    [[ -e "$dev" ]] || continue
+    dev_bdf=$(basename "$dev")
+    if [[ "$dev_bdf" == "${SLOT_PREFIX}."* ]]; then
+        continue
+    fi
+    [[ -r "$dev/vendor" ]] && [[ -r "$dev/device" ]] || continue
+    raw_v=$(<"$dev/vendor") || continue
+    raw_d=$(<"$dev/device") || continue
+    raw_v="${raw_v,,}"
+    raw_d="${raw_d,,}"
+    raw_v="${raw_v#0x}"
+    raw_d="${raw_d#0x}"
+    raw_v="${raw_v//[[:space:]]/}"
+    raw_d="${raw_d//[[:space:]]/}"
+    [[ -n "$raw_v" && -n "$raw_d" ]] || continue
+    dev_pair="${raw_v}:${raw_d}"
+    for p in "${id_pairs[@]}"; do
+        if [[ "$dev_pair" == "$p" ]]; then
+            echo "[!] SAFETY LOCK: $dev_bdf has the same PCI ID ($p) as the candidate; vfio-pci.ids would capture it too."
+            echo "[*] Read-only scan complete. Nothing written to disk."
+            exit 0
+        fi
+    done
+done
 
 echo "[+] Single valid isolation candidate verified (Read-only mode)."
 echo "CANDIDATE_BDF=${CANDIDATE_BDF} CANDIDATE_IDS=${ID_LIST}"
