@@ -114,12 +114,68 @@ DRACUT_CONF="/etc/dracut.conf.d/wise_linux_vfio.conf"
 DEBIAN_MODULES="/etc/initramfs-tools/modules"
 ARCH_MKINITCPIO="/etc/mkinitcpio.conf"
 BACKUP_DIR=$(mktemp -d /tmp/wise_initramfs.XXXXXX)
+IMG_BACKUP="${STATE_DIR}/initramfs.pre_run.bak"
+ORIG_IMG=""
 HAD_MODPROBE=0
 HAD_DRACUT=0
 HAD_DEBIAN_MODULES=0
 HAD_ARCH_MKINITCPIO=0
 DRACUT_RAN=0
 INITRAMFS_RAN=0
+
+resolve_running_initramfs_image() {
+    local kver pkgbase=""
+    kver="$(uname -r)"
+    case "$DISTRO" in
+        fedora)
+            echo "/boot/initramfs-${kver}.img"
+            ;;
+        arch)
+            if [[ -r "/usr/lib/modules/${kver}/pkgbase" ]]; then
+                pkgbase=$(tr -d '[:space:]' < "/usr/lib/modules/${kver}/pkgbase" 2>/dev/null || true)
+            fi
+            pkgbase="${pkgbase:-linux}"
+            echo "/boot/initramfs-${pkgbase}.img"
+            ;;
+        debian)
+            echo "/boot/initrd.img-${kver}"
+            ;;
+        *)
+            echo ""
+            ;;
+    esac
+}
+
+rollback_rebuild_or_restore() {
+    local rebuild_rc=0
+    echo "[*] Rebuilding the initramfs without the Wise Linux changes..."
+    set +e
+    case "$DISTRO" in
+        fedora) dracut -f ;;
+        debian) update-initramfs -u -k all ;;
+        arch)   mkinitcpio -P ;;
+    esac
+    rebuild_rc=$?
+    set -e
+
+    if (( rebuild_rc == 0 )); then
+        rm -f "$IMG_BACKUP"
+        echo "[*] Rollback initramfs rebuild completed."
+        return 0
+    fi
+
+    if [[ -n "$ORIG_IMG" && -f "$IMG_BACKUP" ]]; then
+        if cp -f "$IMG_BACKUP" "$ORIG_IMG"; then
+            rm -f "$IMG_BACKUP"
+            echo "[!] WARNING: Rollback initramfs rebuild failed (exit $rebuild_rc), but the original running-kernel initramfs image ($ORIG_IMG) was restored from backup."
+            echo "[!] Check /boot free space and system logs before rebooting."
+            return 0
+        fi
+    fi
+
+    echo "[!] CRITICAL: Rollback initramfs rebuild failed! Do NOT reboot yet — boot an older kernel or rebuild initramfs manually BEFORE rebooting."
+    return 1
+}
 
 cleanup() {
     rm -rf "$BACKUP_DIR"
@@ -167,8 +223,9 @@ rollback() {
                 rm -f "$DRACUT_CONF"
             fi
             if [[ "$DRACUT_RAN" -eq 1 ]]; then
-                echo "[*] Rebuilding the initramfs without the Wise Linux changes..."
-                dracut -f >/dev/null 2>&1 || true
+                rollback_rebuild_or_restore || true
+            else
+                rm -f "$IMG_BACKUP"
             fi
             ;;
         debian)
@@ -176,8 +233,9 @@ rollback() {
                 cp -pf "$BACKUP_DIR/debian_modules" "$DEBIAN_MODULES"
             fi
             if [[ "$INITRAMFS_RAN" -eq 1 ]]; then
-                echo "[*] Rebuilding the initramfs without the Wise Linux changes..."
-                update-initramfs -u -k all >/dev/null 2>&1 || true
+                rollback_rebuild_or_restore || true
+            else
+                rm -f "$IMG_BACKUP"
             fi
             ;;
         arch)
@@ -185,8 +243,9 @@ rollback() {
                 cp -pf "$BACKUP_DIR/mkinitcpio.conf" "$ARCH_MKINITCPIO"
             fi
             if [[ "$INITRAMFS_RAN" -eq 1 ]]; then
-                echo "[*] Rebuilding the initramfs without the Wise Linux changes..."
-                mkinitcpio -P >/dev/null 2>&1 || true
+                rollback_rebuild_or_restore || true
+            else
+                rm -f "$IMG_BACKUP"
             fi
             ;;
     esac
@@ -213,6 +272,14 @@ if ! grep -Fqx "options vfio-pci ids=${DETECTED_IDS}" "$MODPROBE_CONF"; then
     false
 fi
 
+# Snapshot the running kernel's current initramfs image before rebuilding (skip safely if absent, e.g. UKI)
+ORIG_IMG="$(resolve_running_initramfs_image)"
+rm -f "$IMG_BACKUP"
+if [[ -n "$ORIG_IMG" && -f "$ORIG_IMG" ]]; then
+    echo "[*] Saving pre-rebuild snapshot of $ORIG_IMG..."
+    cp -a "$ORIG_IMG" "$IMG_BACKUP"
+fi
+
 # 2. Force early loading of VFIO drivers inside the initramfs and rebuild
 case "$DISTRO" in
     fedora)
@@ -233,6 +300,8 @@ case "$DISTRO" in
         MODULE_PATH=$(modinfo -F filename vfio-pci 2>/dev/null || true)
         if [[ "$MODULE_PATH" == "(builtin)" ]]; then
             echo "[*] vfio-pci is built into this kernel; no module check needed."
+        elif [[ -z "$ORIG_IMG" || ! -f "$ORIG_IMG" ]]; then
+            echo "[!] WARNING: initramfs image not found (${ORIG_IMG:-unknown}); VFIO modules not verified."
         else
             INITRD_LIST=$(lsinitrd 2>/dev/null || true)
             if [[ -z "$INITRD_LIST" ]]; then
@@ -284,12 +353,19 @@ case "$DISTRO" in
         MODULE_PATH=$(modinfo -F filename vfio-pci 2>/dev/null || true)
         if [[ "$MODULE_PATH" == "(builtin)" ]]; then
             echo "[*] vfio-pci is built into this kernel; no module check needed."
-        elif command -v lsinitramfs >/dev/null 2>&1 && [[ -f "/boot/initrd.img-$(uname -r)" ]]; then
-            if lsinitramfs "/boot/initrd.img-$(uname -r)" 2>/dev/null | grep -qE 'vfio[-_]pci\.ko'; then
-                echo "[+] Verified: the initramfs contains the VFIO modules."
-            else
-                echo "[!] Verification failed: the new initramfs does not contain the vfio-pci module."
+        elif [[ ! -f "$ORIG_IMG" ]]; then
+            echo "[!] WARNING: initramfs image not found ($ORIG_IMG); VFIO modules not verified."
+        elif ! command -v lsinitramfs >/dev/null 2>&1; then
+            echo "[!] WARNING: lsinitramfs not found; VFIO modules in $ORIG_IMG not verified."
+        else
+            INITRD_LIST=$(lsinitramfs "$ORIG_IMG" 2>/dev/null || true)
+            if [[ -z "$INITRD_LIST" ]]; then
+                echo "[!] WARNING: Could not read $ORIG_IMG contents; VFIO modules not verified."
+            elif ! grep -qE 'vfio[-_]pci\.ko' <<< "$INITRD_LIST"; then
+                echo "[!] Verification failed: vfio-pci missing from $ORIG_IMG."
                 false
+            else
+                echo "[+] Verified: $ORIG_IMG contains the VFIO modules."
             fi
         fi
 
@@ -354,16 +430,22 @@ PYEOF
         MODULE_PATH=$(modinfo -F filename vfio-pci 2>/dev/null || true)
         if [[ "$MODULE_PATH" == "(builtin)" ]]; then
             echo "[*] vfio-pci is built into this kernel; no module check needed."
-        elif command -v lsinitcpio >/dev/null 2>&1; then
-            ARCH_IMG=""
-            for img in /boot/initramfs-linux.img /boot/initramfs-*.img; do
-                if [[ -f "$img" && "$img" != *fallback* ]]; then
-                    ARCH_IMG="$img"
-                    break
+        else
+            ARCH_IMG="$ORIG_IMG"
+            if [[ ! -f "$ARCH_IMG" ]]; then
+                echo "[!] WARNING: initramfs image not found ($ARCH_IMG); VFIO modules not verified (UKI or custom boot layout)."
+            elif ! command -v lsinitcpio >/dev/null 2>&1; then
+                echo "[!] WARNING: lsinitcpio not found; VFIO modules in $ARCH_IMG not verified."
+            else
+                INITRD_LIST=$(lsinitcpio "$ARCH_IMG" 2>/dev/null || true)
+                if [[ -z "$INITRD_LIST" ]]; then
+                    echo "[!] WARNING: Could not read $ARCH_IMG contents; VFIO modules not verified."
+                elif ! grep -qE 'vfio[-_]pci\.ko' <<< "$INITRD_LIST"; then
+                    echo "[!] Verification failed: vfio-pci missing from $ARCH_IMG."
+                    false
+                else
+                    echo "[+] Verified: $ARCH_IMG contains the VFIO modules."
                 fi
-            done
-            if [[ -n "$ARCH_IMG" ]] && lsinitcpio "$ARCH_IMG" 2>/dev/null | grep -qE 'vfio[-_]pci\.ko'; then
-                echo "[+] Verified: $ARCH_IMG contains the VFIO modules."
             fi
         fi
 
@@ -371,3 +453,5 @@ PYEOF
         echo "[!] Reboot is required for VFIO to claim the secondary GPU at early boot."
         ;;
 esac
+
+rm -f "$IMG_BACKUP"
