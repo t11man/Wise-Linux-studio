@@ -12,7 +12,7 @@ Wise Linux Studio is an GUI (Python/Tkinter + shell scripts) that builds and run
 
 Linux already has powerful tools for virtualization and GPU passthrough, but they are scattered and complicated to configure. This project puts the essential steps in one window, with safety checks and a restore button.
 
-(v1.1.0). The VM-only workflow (buttons 5 and 6) is the main usable feature. GPU isolation (buttons 1 to 3) edits your boot configuration as root, is experimental, and has not been tested on real dual-GPU hardware yet. Please read the Safety & status section before using it.»
+(v1.1.0). The VM-only workflow (buttons 5 and 6) . GPU isolation (buttons 1 to 3) edits your boot configuration as root, is experimental, and has not been tested on real dual-GPU hardware yet. Please read the Safety & status section before using it.»
 
 ✨ Features
 
