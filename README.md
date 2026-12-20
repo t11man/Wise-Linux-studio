@@ -32,13 +32,20 @@ Least privilege: scanning needs no root; every system-changing step asks for you
 Script checks: the GUI refuses to run scripts that are symlinks or group/world-writable.
 Sleep protection: the viewer runs under "systemd-inhibit" so the machine does not suspend while the VM runs.
 🎯 Which buttons do I need?
-Goal| Buttons
-A Windows desktop inside Fedora (most users)| 5. Build Ghost VM once, then 6. Launch VM
-Check your hardware (changes nothing)| 1. Scan GPU
-Turn on IOMMU in the kernel (when the scan asks for it)| 2a. Enable IOMMU, reboot, scan again
-Isolate a secondary GPU for passthrough| 1, 2, 3, reboot, scan again, then 5 (experimental)
-Undo what the tool changed| 4. Restore System, then reboot
-Check resources without building anything| Test Mode (Dry-Run)
+Goal
+Buttons
+A Windows desktop inside Fedora (most users)
+Build Ghost VM once, then 6. Launch VM
+Check your hardware (changes nothing)
+Scan GPU
+Turn on IOMMU in the kernel (when the scan asks for it)
+2a. Enable IOMMU, reboot, scan again
+Isolate a secondary GPU for passthrough
+1, 2, 3, reboot, scan again, then 5 (experimental)
+Undo what the tool changed
+Restore System, then reboot
+Check resources without building anything
+Test Mode (Dry-Run)
 VM-only workflow (recommended)
 Press 5. Build Ghost VM and wait for Windows to install itself.
 Press 6. Launch VM whenever you want Windows.
@@ -57,15 +64,24 @@ Arch Linux (Arch, EndeavourOS, Manjaro, CachyOS): uses pacman, grub-mkconfig, /e
 Arch bootloader note: Phase 2 (VM-only workflow) works with any bootloader. Phase 1 automated kernel parameter setup (2a. Enable IOMMU / 2. Setup GRUB) requires GRUB; if systemd-boot is detected (/boot/loader/loader.conf), the script warns safely and prints the manual entry flags instead of altering boot files.
 For buttons 5 and 6: hardware virtualization enabled in the BIOS (VT-x / AMD-V), at least 8 GB of host RAM (12 GB+ recommended), at least 25 GB of free disk space (about 80 GB recommended), UEFI, and a Windows 11 ISO.
 For GPU isolation (buttons 1 to 3): a desktop with two GPUs, the CPU's integrated GPU (iGPU) plus a dedicated NVIDIA or AMD GPU, UEFI, VT-d / AMD-Vi enabled, GRUB bootloader, and the monitor connected to the iGPU port.
-Configuration| Status
-Dell Latitude E5550 (Fedora, single Intel iGPU)| VM-only workflow tested; Scan GPU correctly identified the GPU, the safety lock kept the Phase 1 buttons locked, and the tool directed the user to the VM workflow
-Ubuntu / Debian / Arch Linux| Supported since v1.1 (Phase 1 & Phase 2 multi-distro paths)
-Desktop with iGPU + dedicated GPU| Experimental / Not tested on dual-GPU hardware yet
-Real GPU isolation and attaching| Not tested on dual-GPU hardware
-AMD GPUs| Untested
-Two dedicated GPUs| Untested
-Single dedicated GPU without an iGPU| Experimental / CLI-ready via vm_launch.sh (not yet exposed in GUI)
-Other Linux distributions| Unsupported
+Configuration
+Status
+Dell Latitude E5550 (Fedora, single Intel iGPU)
+VM-only workflow tested; Scan GPU correctly identified the GPU, the safety lock kept the Phase 1 buttons locked, and the tool directed the user to the VM workflow
+Ubuntu / Debian / Arch Linux
+Supported since v1.1 (Phase 1 & Phase 2 multi-distro paths)
+Desktop with iGPU + dedicated GPU
+Experimental / Not tested on dual-GPU hardware yet
+Real GPU isolation and attaching
+Not tested on dual-GPU hardware
+AMD GPUs
+Untested
+Two dedicated GPUs
+Untested
+Single dedicated GPU without an iGPU
+Experimental / CLI-ready via vm_launch.sh (not yet exposed in GUI)
+Other Linux distributions
+Unsupported
 🚀 Install & run
 One-click setup (Fedora, Ubuntu/Debian, and Arch Linux — recommended):
 git clone https://github.com/t11man/Wise-Linux-studio.git
@@ -96,12 +112,18 @@ Understand the risks before using buttons 1 to 4. They change your boot configur
 Keep a Linux live USB ready and back up important files.
 Do not experiment on your only machine.
 Read the scan table carefully before pressing 2. Setup GRUB.
-Area| Status
-GUI, read-only scan, safety lock, unattended Windows 11 install| Tested on a Dell Latitude E5550 running Fedora (single Intel iGPU): the VM workflow works, and the safety lock correctly refused to unlock GPU isolation on single-GPU hardware
-GRUB / initramfs steps and GPU isolation| Not tested on dual-GPU hardware
-Attaching the isolated GPU to the VM| Not tested
-Anti-cheat compatibility| Not tested
-AMD GPUs and other distributions| Untested / unsupported
+Area
+Status
+GUI, read-only scan, safety lock, unattended Windows 11 install
+Tested on a Dell Latitude E5550 running Fedora (single Intel iGPU): the VM workflow works, and the safety lock correctly refused to unlock GPU isolation on single-GPU hardware
+GRUB / initramfs steps and GPU isolation
+Not tested on dual-GPU hardware
+Attaching the isolated GPU to the VM
+Not tested
+Anti-cheat compatibility
+Not tested
+AMD GPUs and other distributions
+Untested / unsupported
 Treat GPU isolation as experimental until it has been tested and reviewed on real dual-GPU hardware.
 🔐 Security & Transparency
 Why pkexec / root privileges are requested:
@@ -137,19 +159,32 @@ Rebuilding the VM deletes the existing one (the GUI asks first).
 Only English (en-US) Windows 11 ISOs with the Pro edition are supported.
 Supported distro families are Fedora, Ubuntu/Debian, and Arch Linux; other distributions/init systems are unsupported.
 📁 Project layout
-File| Purpose
-"wise_linux_gui.py"| The graphical interface
-"distro_detect.sh"| Reusable host OS classifier (fedora, debian, arch, unsupported)
-"install.sh"| One-click multi-distro dependency, libvirt, virtio-win.iso, and launcher setup
-"gpu_detect.sh"| Read-only GPU and IOMMU scanner
-"iommu_enable.sh"| Adds the IOMMU kernel arguments only (button 2a)
-"grub_setup.sh"| Adds VFIO boot arguments, re-verifies hardware, keeps backups
-"initramfs_setup.sh"| Rebuilds the initramfs for VFIO
-"restore_system.sh"| Removes what the tool added
-"vm_builder.sh"| Builds the Windows 11 VM (unattended)
-"vm_launch.sh"| Starts and manages VM lifecycle, restores configurations, cleans hooks
-"create_debloat_iso.sh"| Builds the Windows answer ISO (Creator / Gaming profiles)
-"single_gpu_hooks.sh"| Single-GPU passthrough helper & libvirt hook (CLI-ready)
+File
+Purpose
+"wise_linux_gui.py"
+The graphical interface
+"distro_detect.sh"
+Reusable host OS classifier (fedora, debian, arch, unsupported)
+"install.sh"
+One-click multi-distro dependency, libvirt, virtio-win.iso, and launcher setup
+"gpu_detect.sh"
+Read-only GPU and IOMMU scanner
+"iommu_enable.sh"
+Adds the IOMMU kernel arguments only (button 2a)
+"grub_setup.sh"
+Adds VFIO boot arguments, re-verifies hardware, keeps backups
+"initramfs_setup.sh"
+Rebuilds the initramfs for VFIO
+"restore_system.sh"
+Removes what the tool added
+"vm_builder.sh"
+Builds the Windows 11 VM (unattended)
+"vm_launch.sh"
+Starts and manages VM lifecycle, restores configurations, cleans hooks
+"create_debloat_iso.sh"
+Builds the Windows answer ISO (Creator / Gaming profiles)
+"single_gpu_hooks.sh"
+Single-GPU passthrough helper & libvirt hook (CLI-ready)
 🤝 Contributing
 Wise Linux Studio is an early beta, and real hardware testing is the most valuable contribution right now. Reviews from people who know VFIO, libvirt/QEMU, boot internals (GRUB, BLS, dracut, initramfs-tools, mkinitcpio) and NVIDIA/AMD behavior are very welcome.
 When you open an issue, please include:
@@ -160,3 +195,4 @@ The scan table printed by 1. Scan GPU
 Relevant logs and error messages
 📜 License
 See LICENSE. Provided as is, with no warranty. You use it at your own risk.
+##
