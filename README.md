@@ -609,6 +609,14 @@ When you open an issue, please include:
 
 * Relevant logs and error messages.
 
+### 💡 Why This Project Matters
+
+GPU passthrough on Linux is powerful but notoriously unforgiving: a single wrong kernel argument or a misidentified GPU can leave a machine unable to boot normally, and the knowledge needed to do it safely is scattered across wikis, forum threads and distro-specific guides. Wise Linux Studio exists to close that gap. It puts the whole workflow — hardware scan, IOMMU check, boot configuration, initramfs rebuild, VM creation and restore — behind one window, across Fedora, Ubuntu/Debian and Arch, with safety as the first design rule rather than an afterthought.
+
+That safety focus is deliberate, because this tool touches the most sensitive part of a Linux system: its boot configuration, as root. The scanner is read-only and needs no privileges. GPU isolation stays locked unless exactly one suitable secondary GPU is found, and the GPU driving your display is never a candidate. Original configurations are backed up before the first change and never overwritten, every system-changing step asks for authentication through `pkexec`, and a Restore button plus a documented manual recovery path exist for when something goes wrong. This is not theory: on a Dell Latitude E5550 with a single Intel GPU, the scan correctly identified the hardware, the safety lock refused to unlock the isolation steps, and the tool directed the user to the VM workflow instead — failing closed, as designed.
+
+The project is maintained by a single developer, and it is honest about its status: the Windows 11 VM workflow is tested on real hardware, while dual-GPU isolation is still experimental and awaiting testing on real dual-GPU machines. That is exactly why careful review matters here. Root shell scripts that edit GRUB, BLS entries and initramfs across three distribution families are precisely the kind of code where an extra pair of expert eyes — human or AI-assisted — prevents real users from breaking real machines. Contributions, hardware test reports and security reviews are welcome.
+
 ### 📜 License
 
 See [LICENSE](https://github.com/t11man/Wise-Linux-studio/blob/main/LICENSE?utm_source=chatgpt.com).
