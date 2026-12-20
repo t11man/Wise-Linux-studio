@@ -583,7 +583,7 @@ sudo reboot
 
 ### 🤝 Contributing
 
-Wise Linux Studio is an full v1.1.2 now , and real hardware testing is the most valuable contribution right now.
+Wise Linux Studio is an v1.1.2 now , and real hardware testing is the most valuable contribution right now.
 
 Reviews from people who know:
 
